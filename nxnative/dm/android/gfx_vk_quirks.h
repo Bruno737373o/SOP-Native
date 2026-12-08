@@ -16,6 +16,7 @@ typedef struct {
     uint32_t vendor, device, version, api;   // VkPhysicalDeviceProperties
     int driver;                              // VkDriverId, 0 when the device does not say (Vulkan 1.1 without VK_KHR_driver_properties)
     char name[64];                           // the driver's own name ("Qualcomm Technologies Inc. Adreno Vulkan Driver", "turnip Mesa driver")
+    char dev_name[64];                       // physical device name (VkPhysicalDeviceProperties.deviceName)
 } vk_gpu;
 
 extern unsigned char g_vk_quirks[VQ_COUNT];
@@ -24,3 +25,5 @@ void vk_quirks_init(VkPhysicalDevice pd, const VkPhysicalDeviceProperties *p);  
 static inline int vk_quirk(enum vk_quirk q) { return g_vk_quirks[q]; }
 const char *vk_driver_kind(void);   // "qualcomm", "turnip", "mali", ... or "unknown": for logs and porter's driver choice
 int vk_is_mali(void);                // ARM Mali (proprietary or PanVK)
+int vk_is_adreno6xx(void);           // Adreno 6xx family (e.g. A610/A618/A619/A640/A650/A660)
+int vk_is_xclipse(void);             // Samsung Xclipse (AMD RDNA mobile GPU + proprietary Vulkan)

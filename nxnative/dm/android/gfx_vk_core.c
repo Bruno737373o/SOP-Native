@@ -40,6 +40,36 @@ uint64_t vk_sys_ram_mb(void) {
     return mb;
 }
 
+static uint64_t zc_chunk_size(void) {
+    const char *e = getenv("DM_VK_ZC_CHUNK_MB");
+    if (e && *e) {
+        int mb = atoi(e);
+        if (mb > 0) {
+            if (mb < 16) mb = 16;
+            if (mb > 256) mb = 256;
+            return (uint64_t)mb << 20;
+        }
+    }
+    uint64_t ram = vk_sys_ram_mb();
+    if (ram <= 4608ull) return 64ull << 20;
+    if (ram <= 9216ull) return 128ull << 20;
+    return 256ull << 20;
+}
+
+static int active_sub_slots(void) {
+    return vk_sys_ram_mb() <= 4608ull ? 4 : 8;
+}
+
+static VkDeviceSize scratch_blk_size(void) {
+    static int env_mb = -1;
+    if (env_mb < 0) {
+        const char *e = getenv("DM_VK_SCRATCH_MB");
+        env_mb = (e && atoi(e) > 0) ? atoi(e) : 0;
+    }
+    if (env_mb > 0) return (VkDeviceSize)env_mb << 20;
+    return vk_sys_ram_mb() <= 6656ull ? (4u << 20) : (8u << 20);
+}
+
 // DM_VK_MEM_DIAG=1 at startup: observe copied-pool costs without changing memory protection or rendering.
 static int mem_diag_on(void) {
     static _Thread_local int on = -1;
@@ -152,18 +182,27 @@ void vk_init(void) {
     // against 22-27 ms here on Qualcomm's driver. A driver that does not load, or offers no Vulkan 1.3 GPU, leaves the system's
     const char *drv = getenv("DM_VK_DRIVER"); void *lib = NULL;
     if (drv && *drv) {
-        Dl_info di; char dir[512] = "", dirs[520] = "";   // the APK's extracted libraries (mkapk.py: extractNativeLibs), where adrenotools finds its hooks and the driver
+        Dl_info di; char dir[512] = "", dirs[520] = "", custom_dir[520] = "";
+        const char *custom_name = drv;
+        // hookLibDir always points to the APK's extracted libraries (extractNativeLibs); customDriverDir points either there or to an imported driver directory.
         if (dladdr((void *)vk_init, &di) && di.dli_fname && strrchr(di.dli_fname, '/')) {
             snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(di.dli_fname, '/') - di.dli_fname), di.dli_fname); snprintf(dirs, sizeof dirs, "%s/", dir); }
+        const char *slash = (drv[0] == '/') ? strrchr(drv, '/') : NULL;
+        if (slash && slash[1]) {
+            snprintf(custom_dir, sizeof custom_dir, "%.*s", (int)(slash - drv + 1), drv);
+            custom_name = slash + 1;
+        } else {
+            snprintf(custom_dir, sizeof custom_dir, "%s", dirs);
+        }
         void *at = dlopen("libadrenotools.so", RTLD_NOW | RTLD_LOCAL);
         void *(*open_vk)(int, int, const char *, const char *, const char *, const char *, const char *, void **) =
             at ? (void *(*)(int, int, const char *, const char *, const char *, const char *, const char *, void **))dlsym(at, "adrenotools_open_libvulkan") : NULL;
         if (!open_vk || !*dir) VKLOG("[RED] DM_VK_DRIVER %s: no libadrenotools in the APK (%s); the system's driver instead", drv, at ? "no adrenotools_open_libvulkan" : dlerror());
-        else if (!(lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, dirs, drv, NULL, NULL)))
-            VKLOG("[RED] DM_VK_DRIVER %s: adrenotools could not load it from %s; the system's driver instead", drv, dir);
+        else if (!(lib = open_vk(RTLD_NOW | RTLD_LOCAL, 1 /* ADRENOTOOLS_DRIVER_CUSTOM */, NULL, dir, custom_dir, custom_name, NULL, NULL)))
+            VKLOG("[RED] DM_VK_DRIVER %s: adrenotools could not load %s from %s; the system's driver instead", drv, custom_name, custom_dir);
         else if (!(p_vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr")) || !drv_has_gpu(p_vkGetInstanceProcAddr)) {
             VKLOG("[RED] DM_VK_DRIVER %s: no Vulkan 1.3 GPU through it; the system's driver instead", drv); lib = NULL; }   // (left loaded: a driver does not always unload cleanly)
-        else VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", drv, dir);
+        else VKLOG("Vulkan driver %s through adrenotools, not the system's (%s)", custom_name, custom_dir);
     }
     if (!lib) {
         if (!(lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL))) die("[vk] libvulkan.so: %s", dlerror());
@@ -227,6 +266,10 @@ void vk_init(void) {
         "VK_EXT_texel_buffer_alignment", "VK_EXT_4444_formats", "VK_KHR_shader_integer_dot_product", "VK_EXT_private_data"};
     for (unsigned i = 0; !v12 && i < sizeof promo12 / sizeof *promo12 && non < 64; i++) if (has_ext(ex, ne, promo12[i])) { on[non++] = promo12[i]; npromo++; }
     for (unsigned i = 0; !v13 && i < sizeof promo13 / sizeof *promo13 && non < 64; i++) if (has_ext(ex, ne, promo13[i])) { on[non++] = promo13[i]; npromo++; }
+    if (!v14 && non < 64) {
+        if (has_ext(ex, ne, "VK_KHR_load_store_op_none")) { on[non++] = "VK_KHR_load_store_op_none"; if (!v13) npromo++; }
+        else if (has_ext(ex, ne, "VK_EXT_load_store_op_none")) { on[non++] = "VK_EXT_load_store_op_none"; if (!v13) npromo++; }
+    }
     // features: what the replay uses when the device has it. VkPhysicalDeviceVulkan11/12/13Features are valid only on a 1.2 / 1.3 device (a 1.1 driver ignores
     // them and nothing would be enabled); below that, the same features come through Vulkan 1.1's own structs and those of the extensions enabled above (xf)
     static const struct { const char *ext; VkStructureType s; } XF[] = {   // ext NULL: Vulkan 1.1 core, VkPhysicalDeviceVulkan11Features's members
@@ -265,6 +308,11 @@ void vk_init(void) {
     V.has_draw_count = v12 ? f12.drawIndirectCount : is_on(on, non, "VK_KHR_draw_indirect_count");
     V.has_imageless = v12 ? f12.imagelessFramebuffer : featx(xf, nxf, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES)[0] && is_on(on, non, "VK_KHR_create_renderpass2");
     V.has_img_fmt_list = v12 || is_on(on, non, "VK_KHR_image_format_list");
+    {
+        int ls_none = is_on(on, non, "VK_KHR_load_store_op_none") || is_on(on, non, "VK_EXT_load_store_op_none");
+        V.has_store_none = v13 || ls_none;
+        V.has_load_none = v14 || ls_none;
+    }
     if (!V.has_imageless && !V.has_dynrender) die("[vk] the device has neither dynamic rendering nor imageless framebuffers with render pass 2: passes cannot be begun");
     if (!v13) VKLOG("Vulkan %u.%u device: %u extensions enabled for the features promoted to 1.2 / 1.3; dynamic rendering %s", VK_API_VERSION_MAJOR(V.props.apiVersion),
                     VK_API_VERSION_MINOR(V.props.apiVersion), npromo, V.has_dynrender ? "yes" : "no (render pass objects only)");
@@ -357,6 +405,7 @@ void vk_init(void) {
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, V.qf, 1, &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enf, 0, 1, &qci, 0, NULL, non, on, NULL};
     VKCHK(vkCreateDevice(V.pd, &dci, NULL, &V.dev));
+    { const char *guard = getenv("DM_VK_DRIVER_GUARD"); if (guard && *guard) unlink(guard); }
     vkGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)p_vkGetInstanceProcAddr(V.inst, "vkGetDeviceProcAddr");
 #define VK_LOADD(f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f); if (!f) f = (PFN_##f)vkGetDeviceProcAddr(V.dev, #f "KHR"); if (!f) f = (PFN_##f)p_vkGetInstanceProcAddr(V.inst, #f);   // a promoted function by its extension's name (Vulkan 1.1 / 1.2 devices)
     VK_DEV_FNS(VK_LOADD)
@@ -374,6 +423,11 @@ void vk_init(void) {
     VKLOG("%s, Vulkan %u.%u, driver %#x; timeline semaphores %s, BC %s, ASTC %s, geometry shaders %s, nullDescriptor %s, custom border colours %s, depth clip control %s, transform feedback %s; pipeline cache %zu bytes",
           V.props.deviceName, VK_API_VERSION_MAJOR(V.props.apiVersion), VK_API_VERSION_MINOR(V.props.apiVersion), V.props.driverVersion, V.has_timeline ? "yes" : "no (fences)",
           V.has_bc ? "yes" : "no (decoded on the CPU)", V.has_astc ? "yes" : "no", V.has_gs ? "yes" : "no", V.has_robust2 ? "yes" : "no", V.has_custom_border ? "yes" : "no", V.has_depth_clip_ctl ? "yes" : "no", V.has_xfb ? "yes" : "no", dn);
+    VKLOG("system RAM %llu MiB: zc_chunk %llu MiB, sub_slots %d, scratch_blk %llu MiB",
+          (unsigned long long)vk_sys_ram_mb(),
+          (unsigned long long)(zc_chunk_size() >> 20),
+          active_sub_slots(),
+          (unsigned long long)(scratch_blk_size() >> 20));
     if (mem_diag_on()) VKLOG("[memdiag] enabled storage-image features: extended-formats %s, read-without-format %s, write-without-format %s",
         en.shaderStorageImageExtendedFormats ? "yes" : "no", en.shaderStorageImageReadWithoutFormat ? "yes" : "no", en.shaderStorageImageWriteWithoutFormat ? "yes" : "no");
     slots_init();
@@ -479,6 +533,40 @@ static void pool_cache_sync(vkpool_t *p, int invalidate, uint64_t lo, uint64_t h
     else { VKCHK(vkFlushMappedMemoryRanges(V.dev, 1, &range)); }
     if (diag) mem_diag_note(invalidate ? 4 : 3, t, range.size == VK_WHOLE_SIZE ? p->hi - p->lo - range.offset : range.size);
 }
+static _Atomic int g_zc_broken;
+static int ahb_pick_fd(int *fds, int nfd, size_t size, void **out_map, int *out_errno) {
+    int last_err = 0;
+    if (out_map) *out_map = MAP_FAILED;
+    if (out_errno) *out_errno = 0;
+    for (int i = 0; i < nfd; i++) {
+        void *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
+        if (m != MAP_FAILED) {
+            for (int j = 0; j < nfd; j++) if (j != i) close(fds[j]);
+            if (out_map) *out_map = m; else munmap(m, size);
+            return fds[i];
+        }
+        last_err = errno;
+    }
+    for (int i = 0; i < nfd; i++) close(fds[i]);
+    if (out_errno) *out_errno = last_err;
+    return -1;
+}
+static int pool_cached_on(void) {
+    const char *e = getenv("DM_VK_POOL_CACHED");
+    if (e && *e) return atoi(e) != 0;
+    return vk_is_mali() || atomic_load(&g_zc_broken);
+}
+static VkResult pool_copied_alloc_auto(vkpool_t *p, uint64_t size) {
+    int cached = pool_cached_on();
+    VkResult r = VK_ERROR_FEATURE_NOT_PRESENT;
+    if (cached && vkFlushMappedMemoryRanges && vkInvalidateMappedMemoryRanges) r = pool_copied_alloc(p, size, 1);
+    if (r == VK_ERROR_DEVICE_LOST) VKCHK(r);
+    if (r) {
+        if (cached && mem_diag_on()) VKLOG("[memdiag] cached pool unavailable (%d), using coherent memory", r);
+        r = pool_copied_alloc(p, size, 0);
+    }
+    return r;
+}
 // Freed zero-copy pools' buffers, kept for the next pool of the same size (DM_VK_POOL_REUSE=0 turns it off): a pool made from one skips the hardware buffer's
 // allocation (a binder call to the allocator service) and the driver's import, which took Pokémon Scarlet's three loading threads ~130 + ~100 ms each while a thrown
 // ball's capture assets load (they drop old pools as they make new ones; the game waits on them, frames of 100-220 ms), and a pool dropped from a game thread no longer
@@ -488,7 +576,7 @@ typedef struct { AHardwareBuffer *ahb; VkBuffer buf; VkDeviceMemory mem; uint64_
 enum { ZCF_N = 128 };
 static uint64_t zcf_max_bytes(void) {
     uint64_t ram = vk_sys_ram_mb();
-    if (ram <= 4608ull) return 64ull << 20;
+    if (ram <= 4608ull) return 16ull << 20;
     if (ram <= 6656ull) return 128ull << 20;
     if (ram <= 8704ull) return 192ull << 20;
     return 384ull << 20;
@@ -541,8 +629,15 @@ static slab_t *g_slab[SLAB_NCLS]; static pthread_mutex_t g_slab_mu = PTHREAD_MUT
 static uint64_t g_slab_used, g_slab_bytes;   // pools placed in slabs so far, slab memory (under g_slab_mu: the pool line)
 static int slab_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_POOL_SLABS"); v = !(e && !atoi(e)); } return v; }
 static slab_t *slab_new(int c) {   // a slab of class c, allocated and imported (no lock held)
-    uint64_t sb = (uint64_t)SLAB_PAGES[c] << 12; uint32_t n = 64;
-    if (sb * n < (2u << 20)) n = (uint32_t)((2u << 20) / sb); if (sb * n > (8u << 20)) n = (uint32_t)((8u << 20) / sb); if (n > SLAB_SLOTS) n = SLAB_SLOTS;
+    uint64_t sb = (uint64_t)SLAB_PAGES[c] << 12;
+    int low4 = vk_sys_ram_mb() <= 4608ull;
+    uint64_t smin = low4 ? (512ull << 10) : (2ull << 20);
+    uint64_t smax = low4 ? (2ull << 20) : (8ull << 20);
+    uint32_t n = low4 ? 16 : 64;
+    if (sb * n < smin) n = (uint32_t)(smin / sb);
+    if (sb * n > smax) n = (uint32_t)(smax / sb);
+    if (n < 1) n = 1;
+    if (n > SLAB_SLOTS) n = SLAB_SLOTS;
     uint64_t size = sb * n; slab_t *s = calloc(1, sizeof *s); if (!s) return NULL;
     s->slot_bytes = sb; s->nslot = s->nfree = n; s->fd = -1;
     AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
@@ -552,8 +647,10 @@ static slab_t *slab_new(int c) {   // a slab of class c, allocated and imported 
         if (!AHardwareBuffer_sendHandleToUnixSocket(s->ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
         close(sv[0]); close(sv[1]);
     }
-    if (nfd >= 1) { s->fd = fds[0]; for (int i = 1; i < nfd; i++) close(fds[i]); }
-    s->map = s->fd >= 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0) : MAP_FAILED;
+    int err = 0;
+    if (nfd >= 1) s->fd = ahb_pick_fd(fds, nfd, size, (void **)&s->map, &err);
+    else s->map = MAP_FAILED;
+    if (s->fd < 0 && (err == EACCES || err == EPERM)) atomic_store(&g_zc_broken, 1);
     VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
@@ -692,10 +789,17 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size, int lazy, co
     close(sv[0]); close(sv[1]);
     if (nfd < 1) { ZC_DROP(); return -1; }
     // copy the pool's current contents into the buffer through a temporary mapping, then put the buffer's pages at the pool's address
-    zcfill_t f = {fds[0], 0, NULL, 0, in}; int rc = zc_place(mem, size, &f, lazy, &done);
+    int err = 0, fd = ahb_pick_fd(fds, nfd, size, NULL, &err);
+    if (fd < 0) {
+        mem_diag_zc(5, "mmap-temporary", size, "errno", err);
+        if (err == EACCES || err == EPERM) atomic_store(&g_zc_broken, 1);
+        ZC_DROP();
+        return -1;
+    }
+    zcfill_t f = {fd, 0, NULL, 0, in}; int rc = zc_place(mem, size, &f, lazy, &done);
     if (rc == -5) mem_diag_zc(5, "mmap-temporary", size, "errno", errno);
     else if (rc == -6) mem_diag_zc(6, "mmap-fixed", size, "errno", errno);
-    for (int i = 0; i < nfd; i++) close(fds[i]);
+    close(fd);
     if (rc) { p->left = zc_unplace(mem, done, lazy, in); ZC_DROP(); return rc == 1 || rc == 2 ? rc : -1; }   // (a slice swapped before the failing one goes back first)
 #undef ZC_DROP
     if (reuse) { p->buf = re.buf; p->mem = re.mem; p->ahb = ahb; p->zero_copy = 1; return 0; }   // imported already
@@ -740,9 +844,11 @@ static int pool_fd(const vkpool_t *p, int *own) {
     int sv[2], fds[16], nfd = -1; if (!p->ahb || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) return -1;
     if (!AHardwareBuffer_sendHandleToUnixSocket(p->ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
     close(sv[0]); close(sv[1]);
-    for (int k = 1; k < nfd; k++) close(fds[k]);
     if (nfd < 1) return -1;
-    *own = 1; return fds[0];
+    size_t sz = p->hi > p->lo ? (size_t)(p->hi - p->lo) : 4096;
+    int fd = ahb_pick_fd(fds, nfd, sz, NULL, NULL);
+    if (fd < 0) return -1;
+    *own = 1; return fd;
 }
 // A zero-copy pool's dma-buf mapped again over [mem, mem+len) in one piece per chunk, read-only (nvn_dirty_defrag: the mappings its protection split never merge), but for
 // the pools inside it, whose pages stay their own. 0 = done; 1 = nothing mapped (no pool is exactly [mem, mem+len): a pool not whole host pages, whose tracked range is
@@ -838,8 +944,14 @@ static int zc_uncached(void) {
     AHardwareBuffer *ahb = NULL; if (AHardwareBuffer_allocate(&d, &ahb)) return v;
     int sv[2], fds[16], nfd = -1;
     if (!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { if (!AHardwareBuffer_sendHandleToUnixSocket(ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16); close(sv[0]); close(sv[1]); }
-    uint8_t *a = nfd >= 1 ? mmap(NULL, N, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0) : MAP_FAILED, *m = malloc(N);
-    for (int i = 0; i < nfd; i++) close(fds[i]);
+    uint8_t *a = MAP_FAILED; int err = 0;
+    int fd = nfd >= 1 ? ahb_pick_fd(fds, nfd, N, (void **)&a, &err) : -1;
+    if (fd >= 0) close(fd);
+    else if (nfd >= 1 && (err == EACCES || err == EPERM)) {
+        atomic_store(&g_zc_broken, 1);
+        VKLOG("hardware buffers: mmap refused (errno %d); bypassing zero-copy and enabling cached copied pools + range readbacks", err);
+    }
+    uint8_t *m = a != MAP_FAILED ? malloc(N) : NULL;
     if (a != MAP_FAILED && m) {
         memset(a, 1, N); memset(m, 1, N);
         uint64_t ta = read_ns(a, N), tm = read_ns(m, N); v = ta > 4 * tm;
@@ -853,7 +965,7 @@ static int zc_uncached(void) {
 // DM_VK_ZEROCOPY_MAX_MB=<n>: pools bigger than n MB are copied, not zero-copy, and kept whole (a copied pool takes no hardware buffer, so no chunks). The Legion Y700
 // 2023's gralloc aborts the process (no error returned) allocating a hardware buffer for Unicorn Overlord's 860 MB pool, while its pools up to 250 MB are fine
 static int zc_over(uint64_t size) { static uint64_t m = 1; if (m == 1) { const char *e = getenv("DM_VK_ZEROCOPY_MAX_MB"); m = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0; } return m && size > m; }
-static int zc_off(void) { static int v = -1; if (v < 0) v = getenv("DM_VK_NO_ZEROCOPY") != NULL; return v; }   // DM_VK_NO_ZEROCOPY (set at all): every pool copied
+static int zc_off(void) { static int v = -1; if (v < 0) v = getenv("DM_VK_NO_ZEROCOPY") != NULL; return v || atomic_load(&g_zc_broken); }   // DM_VK_NO_ZEROCOPY (set at all) or EACCES mmap: every pool copied
 static int zc_low_ram(void) {
     static int v = -1;
     if (v < 0) {
@@ -869,9 +981,10 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     vk_init();
     if (!size) return;
     uint64_t a = (uint64_t)(uintptr_t)mem; int whole = ((a | size) & 0xfff) || zc_over(size);   // copied in one piece
-    uint64_t c = whole ? size : ZC_CHUNK; int m = zc_lazy_mode();
+    uint64_t c = whole ? size : zc_chunk_size(); int m = zc_lazy_mode();
     static uint64_t pg; if (!pg) pg = (uint64_t)getpagesize();   // (a 16 KB-page kernel: a pool only 4 KB-aligned is not swapped in place, it is copied as before)
     // (zero copy off: no lazy pools, and no uncached-read check either)
+    if (!zc_off()) (void)zc_uncached();
     int lazy = !whole && !zc_off() && !((a | size) & (pg - 1)) && m &&
                (m >= 2 || (size > c ? (m == 1 || zc_uncached() || zc_low_ram()) : zc_uncached())) &&
                nvn_dirty_tracked(mem, size);
@@ -930,14 +1043,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : zc_off() ? -4 : zc_over(end - base) ? -5 : lazy ? (p->lazy = 1, 0) : pool_zero_copy(p, (uint8_t *)mem, size, 0, NULL);
     if (zc) {
         static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
-        const char *e = getenv("DM_VK_POOL_CACHED"); int cached = e && atoi(e);
-        VkResult r = VK_ERROR_FEATURE_NOT_PRESENT;
-        if (cached && vkFlushMappedMemoryRanges && vkInvalidateMappedMemoryRanges) r = pool_copied_alloc(p, size, 1);
-        if (r == VK_ERROR_DEVICE_LOST) VKCHK(r);
-        if (r) {
-            if (cached && mem_diag_on()) VKLOG("[memdiag] cached pool unavailable (%d), using coherent memory", r);
-            VKCHK(pool_copied_alloc(p, size, 0));
-        }
+        VKCHK(pool_copied_alloc_auto(p, size));
     }
     pthread_rwlock_wrlock(&g_pool_mu);
     if (g_npool == MAXPOOL) { pthread_rwlock_unlock(&g_pool_mu); die("[vk] too many memory pools"); }
@@ -984,25 +1090,52 @@ static int pool_back(vkpool_t *p, uint64_t serial) {
     }
     if (st == 1) {
         vkpool_t q; memset(&q, 0, sizeof q); zcin_t in = {inr, inn};
+        int copied_fb = 0;
         rc = pool_zero_copy(&q, (uint8_t *)(uintptr_t)lo, size, 1, &in);
-        if (inn && !rc) { static int n; if (n++ < 8) VKLOG("memory pool %#llx +%#llx: given its buffer around the %d pools inside it", (unsigned long long)lo, (unsigned long long)size, inn); }
-        pthread_rwlock_wrlock(&g_pool_mu);
-        if (!rc) {   // (the whole pool on the new buffer: pages an earlier try left on a dropped one included)
-            p->buf = q.buf; p->mem = q.mem; p->ahb = q.ahb; p->boff = q.boff; p->slab = q.slab; p->slot = q.slot; p->zero_copy = 1; p->left = 0; __atomic_store_n(&p->lazy, 0, __ATOMIC_RELEASE);
-            __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);   // a descriptor set memo built with vk_zero_buffer() for it is not reused (set_memo_get keys on vk_pool_gen)
-        } else {
-            if (q.left > p->left) p->left = q.left;   // from mem, so the longest covers the others
-            if (rc == 2) p->lazy_at = pool_ns() + 1000000000ull;   // written by the host lately: later, and not a failed try
-            else { gave_up = rc == 1 || ++p->lazy_n >= LAZY_TRIES; p->lazy_at = pool_ns() + 1000000000ull; if (gave_up) __atomic_store_n(&p->lazy, 2, __ATOMIC_RELEASE); }   // (1: the tracker will not hold it later either)
+        if (rc < 0 && ((rc == -1 && atomic_load(&g_zc_broken)) || p->lazy_n + 1 >= LAZY_TRIES)) {
+            if (!pool_copied_alloc_auto(&q, size)) {
+                q.lo = lo; q.hi = lo + size;
+                q.baseline = malloc(size);
+                q.span = nvn_dirty_span((void *)(uintptr_t)lo, size);
+                if (q.span) nvn_dirty_protect((void *)(uintptr_t)lo, size);
+                memcpy(q.shadow, (const void *)(uintptr_t)lo, size);
+                if (q.baseline) memcpy(q.baseline, q.shadow, size);
+                pool_cache_sync(&q, 0, 0, size);
+                q.synced = 1; q.baseline_complete = 0; q.stamp0 = q.stamp = nvn_dirty_now();
+                pthread_rwlock_wrlock(&g_pool_mu);
+                p->buf = q.buf; p->mem = q.mem; p->shadow = q.shadow; p->baseline = q.baseline;
+                p->noncoherent = q.noncoherent; p->span = q.span; p->synced = q.synced;
+                p->baseline_complete = 0; p->stamp0 = q.stamp0; p->stamp = q.stamp;
+                p->zero_copy = 0; p->left = 0;
+                __atomic_store_n(&p->lazy, 0, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
+                pthread_rwlock_unlock(&g_pool_mu);
+                __atomic_fetch_add(&g_cp_bytes, size, __ATOMIC_RELAXED);
+                static int fb_log; if (fb_log++ < 8) VKLOG("memory pool %#llx +%#llx: fell back to copied buffer after zero-copy failure", (unsigned long long)lo, (unsigned long long)size);
+                rc = 0;
+                copied_fb = 1;
+            }
         }
-        uint32_t tries = p->lazy_n;
-        pthread_rwlock_unlock(&g_pool_mu);
-        if (rc == 2) { static uint64_t n; uint64_t k = ++n; if (k <= 8 || !(k & (k - 1))) VKLOG("memory pool %#llx +%#llx: the host wrote into it in the last second, so its buffer is made a second later (drawn with a zero buffer or skipped meanwhile; %llu so far)",
-                                                                                      (unsigned long long)lo, (unsigned long long)size, (unsigned long long)k); rc = -1; }
-        else if (rc) { static int n; if (n++ < 8 || gave_up) said = rc; rc = -1; if (said) VKLOG("[RED] memory pool %#llx +%#llx: no buffer when the GPU first used it (%d%s), try %u; %s", (unsigned long long)lo,
-                  (unsigned long long)size, said, said == 1 ? ": the dirty-page tracker does not hold its pages" : "", tries ? tries : 1, gave_up ? "no more tries: draws that use it are drawn with a zero buffer or skipped" :
-                  "tried again in a second, its draws drawn with a zero buffer or skipped meanwhile"); }
-        else __atomic_fetch_add(&g_lazy_bytes, size, __ATOMIC_RELAXED);
+        if (!copied_fb) {
+            if (inn && !rc) { static int n; if (n++ < 8) VKLOG("memory pool %#llx +%#llx: given its buffer around the %d pools inside it", (unsigned long long)lo, (unsigned long long)size, inn); }
+            pthread_rwlock_wrlock(&g_pool_mu);
+            if (!rc) {   // (the whole pool on the new buffer: pages an earlier try left on a dropped one included)
+                p->buf = q.buf; p->mem = q.mem; p->ahb = q.ahb; p->boff = q.boff; p->slab = q.slab; p->slot = q.slot; p->zero_copy = 1; p->left = 0; __atomic_store_n(&p->lazy, 0, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);   // a descriptor set memo built with vk_zero_buffer() for it is not reused (set_memo_get keys on vk_pool_gen)
+            } else {
+                if (q.left > p->left) p->left = q.left;   // from mem, so the longest covers the others
+                if (rc == 2) p->lazy_at = pool_ns() + 1000000000ull;   // written by the host lately: later, and not a failed try
+                else { gave_up = rc == 1 || ++p->lazy_n >= LAZY_TRIES; p->lazy_at = pool_ns() + 1000000000ull; if (gave_up) __atomic_store_n(&p->lazy, 2, __ATOMIC_RELEASE); }   // (1: the tracker will not hold it later either)
+            }
+            uint32_t tries = p->lazy_n;
+            pthread_rwlock_unlock(&g_pool_mu);
+            if (rc == 2) { static uint64_t n; uint64_t k = ++n; if (k <= 8 || !(k & (k - 1))) VKLOG("memory pool %#llx +%#llx: the host wrote into it in the last second, so its buffer is made a second later (drawn with a zero buffer or skipped meanwhile; %llu so far)",
+                                                                                          (unsigned long long)lo, (unsigned long long)size, (unsigned long long)k); rc = -1; }
+            else if (rc) { static int n; if (n++ < 8 || gave_up) said = rc; rc = -1; if (said) VKLOG("[RED] memory pool %#llx +%#llx: no buffer when the GPU first used it (%d%s), try %u; %s", (unsigned long long)lo,
+                      (unsigned long long)size, said, said == 1 ? ": the dirty-page tracker does not hold its pages" : "", tries ? tries : 1, gave_up ? "no more tries: draws that use it are drawn with a zero buffer or skipped" :
+                      "tried again in a second, its draws drawn with a zero buffer or skipped meanwhile"); }
+            else __atomic_fetch_add(&g_lazy_bytes, size, __ATOMIC_RELAXED);
+        }
     } else rc = st < 0 ? 1 : st ? -1 : 0;   // removed, waiting or failed, or backed by another thread meanwhile
     pthread_mutex_unlock(&g_lazy_mu);
     free(inr);
@@ -1330,7 +1463,21 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
         else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
     }
     free(df);
-    for (int i = 0; i < s->nblk; i++) s->blk[i].used = 0;
+    VkDeviceSize std_blk = scratch_blk_size();
+    int max_keep = vk_sys_ram_mb() <= 6656ull ? 1 : 2;
+    int kept = 0;
+    for (int i = 0; i < s->nblk; i++) {
+        scratch_blk *b = &s->blk[i];
+        if (kept < max_keep && b->size <= std_blk) {
+            b->used = 0;
+            if (kept != i) s->blk[kept] = *b;
+            kept++;
+        } else {
+            vkDestroyBuffer(V.dev, b->b, NULL);
+            vkFreeMemory(V.dev, b->m, NULL);
+        }
+    }
+    s->nblk = kept;
     for (int i = 0; i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
     s->dp_cur = 0; s->dp_counted = -1;
     // The pool is not reset: each command buffer is reset as it is begun again (the pool allows it). A reset of the transient pool made Adreno's driver free the
@@ -1390,7 +1537,7 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     }
     if (s->nblk == s->capblk) { s->capblk = s->capblk ? 2 * s->capblk : 8; s->blk = realloc(s->blk, s->capblk * sizeof *s->blk); }
     scratch_blk *b = &s->blk[s->nblk++]; memset(b, 0, sizeof *b);
-    static VkDeviceSize blk = 0; if (!blk) { const char *e = getenv("DM_VK_SCRATCH_MB"); blk = e && atoi(e) > 0 ? (VkDeviceSize)atoi(e) << 20 : (vk_sys_ram_mb() <= 6656ull ? (4u << 20) : SCRATCH_BLOCK); }
+    VkDeviceSize blk = scratch_blk_size();
     b->size = n > blk ? (n + 0xffff) & ~0xffffull : blk;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, b->size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
     VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &b->b));
@@ -1440,8 +1587,15 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
     pthread_mutex_lock(&g_imgblk_mu);
     imgblk *b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
     if (!b) {
-        VkDeviceSize img_blk_max = vk_sys_ram_mb() <= 6656ull ? (16u << 20) : IMG_BLOCK;
-        b = calloc(1, sizeof *b); b->type = type; b->cls = (uint32_t)c; VkDeviceSize bs = img_class_size(c) * 64; if (bs < (2 << 20)) bs = 2 << 20; if (bs > img_blk_max) bs = img_blk_max; b->nslot = (uint32_t)(bs / img_class_size(c));   // 64 slots, 2 MB to 16/32 MB
+        uint64_t ram = vk_sys_ram_mb();
+        VkDeviceSize img_blk_min = ram <= 4608ull ? (512u << 10) : (2u << 20);
+        VkDeviceSize img_blk_max = ram <= 4608ull ? (4u << 20) : ram <= 9216ull ? (16u << 20) : IMG_BLOCK;
+        b = calloc(1, sizeof *b); b->type = type; b->cls = (uint32_t)c;
+        VkDeviceSize bs = img_class_size(c) * (ram <= 4608ull ? 16 : 64);
+        if (bs < img_blk_min) bs = img_blk_min;
+        if (bs > img_blk_max) bs = img_blk_max;
+        b->nslot = (uint32_t)(bs / img_class_size(c));   // 16..64 slots, 512 KB..32 MB by RAM budget
+        if (!b->nslot) b->nslot = 1;
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, (VkDeviceSize)b->nslot * img_class_size(c), type};
         if (vkAllocateMemory(V.dev, &ai, NULL, &b->m)) { pthread_mutex_unlock(&g_imgblk_mu); free(b); return VK_NULL_HANDLE; }
         for (uint32_t i = 0; i < b->nslot; i++) b->bits[i >> 6] |= 1ull << (i & 63);
@@ -1461,7 +1615,11 @@ static void img_sub_free(imgsub *s) {   // the slot is free again; surplus empty
         int empty_same = 0;
         for (imgblk *p = g_imgblk[b->cls]; p; p = p->next)
             if (p->type == b->type && p->nfree == p->nslot) empty_same++;
-        if (empty_same > 1) {
+        int drop_blk = 0;
+        if (empty_same > 1) drop_blk = 1;
+        else if (vk_sys_ram_mb() <= 4608ull && empty_same > 0) drop_blk = 1;
+        else if (vk_sys_ram_mb() <= 9216ull && empty_same > 0 && (VkDeviceSize)b->nslot * img_class_size((int)b->cls) >= (4u << 20)) drop_blk = 1;
+        if (drop_blk) {
             imgblk **pp = &g_imgblk[b->cls];
             while (*pp && *pp != b) pp = &(*pp)->next;
             if (*pp == b) { *pp = b->next; free_mem = b->m; free_blk = b; }
@@ -1552,6 +1710,7 @@ static struct {
 } g_pp[N_PPOOL];
 static int g_pp_cur, g_pp_touched_sub;
 static uint64_t g_pp_gen = 1;
+static int active_ppools(void) { return vk_sys_ram_mb() <= 4608ull ? 2 : N_PPOOL; }
 uint64_t vk_persist_pool_gen(void) { return g_pp_gen; }
 void vk_persist_pool_mark_used(void) { g_pp_touched_sub = 1; }
 int vk_persist_pool_rotate(void) {
@@ -1559,7 +1718,7 @@ int vk_persist_pool_rotate(void) {
         g_pp[g_pp_cur].last_fence = g_fence + 1;
         g_pp_touched_sub = 0;
     }
-    int next = (g_pp_cur + 1) % N_PPOOL;
+    int next = (g_pp_cur + 1) % active_ppools();
     if (g_pp[next].last_fence > g_fence) return 0;   // still referenced by the currently open submission; caller falls back per-sub
     if (g_pp[next].pool && g_pp[next].last_fence) {
         mtl_wait(g_pp[next].last_fence, ~0ull);
@@ -1622,10 +1781,14 @@ int vk_pdrv_get(const void *data, size_t n, uint64_t h, VkBuffer *buf, VkDeviceS
 }
 VkDescriptorSet vk_alloc_persist_set(VkDescriptorSetLayout l) {
     const uint32_t *need = dsl_need_lookup(l);
+    int low4 = vk_sys_ram_mb() <= 4608ull;
+    uint32_t max_sets = low4 ? (P_DP_SETS / 2u) : P_DP_SETS;
+    uint32_t cap[10];
+    for (int t = 0; t < 10; t++) cap[t] = low4 ? (P_DP_CAP[t] / 2u) : P_DP_CAP[t];
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (!g_pp[g_pp_cur].pool) g_pp[g_pp_cur].pool = create_descriptor_pool(P_DP_SETS, P_DP_CAP);
-        int fits = g_pp[g_pp_cur].sets < P_DP_SETS;
-        if (need) for (int t = 0; t < 10 && fits; t++) if (need[t] && g_pp[g_pp_cur].used[t] + need[t] > P_DP_CAP[t]) fits = 0;
+        if (!g_pp[g_pp_cur].pool) g_pp[g_pp_cur].pool = create_descriptor_pool(max_sets, cap);
+        int fits = g_pp[g_pp_cur].sets < max_sets;
+        if (need) for (int t = 0; t < 10 && fits; t++) if (need[t] && g_pp[g_pp_cur].used[t] + need[t] > cap[t]) fits = 0;
         if (fits) {
             VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_pp[g_pp_cur].pool, 1, &l};
             VkDescriptorSet set; VkResult r = vkAllocateDescriptorSets(V.dev, &ai, &set);
@@ -1657,10 +1820,14 @@ static void begin_segment(int continuing) {
     pthread_mutex_lock(&g_sub_lock);
     // the next slot of the ring (g_cur is -1 between submissions, so it cannot say where the ring is: every submission took slot 0 and waited in slot_recycle
     // for the one before to finish on the GPU, which kept the replay of a frame from overlapping the GPU work of the last)
-    static int next; g_cur = next; next = (next + 1) % NSLOT; vksub_t *s = &g_slot[g_cur];
+    static int next;
+    int nslots = active_sub_slots();
+    if (nslots > NSLOT) nslots = NSLOT;
+    g_cur = next % nslots; next = (g_cur + 1) % nslots; vksub_t *s = &g_slot[g_cur];
     slot_recycle(s);
     s->npost = 0; s->up_used = 0; s->ngw = 0;
-    static int rb_env = -1; if (rb_env < 0) { const char *e = getenv("DM_VK_POOL_READBACK_RANGES"); rb_env = e && atoi(e); }
+    const char *rb_s = getenv("DM_VK_POOL_READBACK_RANGES");
+    int rb_env = (rb_s && *rb_s) ? (atoi(rb_s) != 0) : (vk_is_mali() || atomic_load(&g_zc_broken));
     s->readback_ranges = rb_env; g_vk_readback_ranges = rb_env;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     s->main = s->mains[0]; s->nmain_used = 1; s->cb_err = 0; s->up = s->ups[0]; s->nup_used = 1; s->nmain_sent = 0;
@@ -1733,8 +1900,13 @@ void vk_img_barrier_nvn(VkCommandBuffer cb, int32_t bits) {
     if (!narrow_bar_on()) { vk_img_barrier_dedup(cb); return; }
     if (cb == tl_bar_cb && tl_bar_state == 1) return;
     if (cb == tl_bar_cb && tl_bar_state >= 2 && tl_bar_state <= 5) {
-        // INVALIDATE_TEXTURE_DESCRIPTOR (0x40) needs full ALL_COMMANDS visibility for descriptor memory.
-        if (bits & 0x40) { vk_img_barrier_all(cb); return; }
+        // INVALIDATE_TEXTURE_DESCRIPTOR (0x40) always needs full ALL_COMMANDS visibility.
+        // After compute/transfer (states 4/5), prior graphics writes were overwritten, so texture/shader
+        // invalidations (0x10/0x20) cannot be elided without leaving earlier RT writes unsynchronized.
+        if ((bits & 0x40) || ((tl_bar_state == 4 || tl_bar_state == 5) && (bits & (0x10 | 0x20)))) {
+            vk_img_barrier_all(cb);
+            return;
+        }
         // ORDER_INDIRECT_DATA (0x08), INVALIDATE_TEXTURE (0x10), INVALIDATE_SHADER (0x20),
         // or INVALIDATE_ZCULL (0x80) after a clean graphics pass upgrades to state 2 (ALL_GRAPHICS).
         if (tl_bar_state == 3 && (bits & (0x08 | 0x10 | 0x20 | 0x80))) tl_bar_state = 2;

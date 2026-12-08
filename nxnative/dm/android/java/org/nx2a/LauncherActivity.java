@@ -27,7 +27,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
-/** First-run NSP + prod.keys setup launcher; forwards straight to GameActivity once unpacked. */
+/** First-run NSP/XCI + prod.keys setup launcher; forwards straight to GameActivity once unpacked. */
 public final class LauncherActivity extends Activity {
     private static final int REQ_PICK_NSP = 1001;
     private static final int REQ_PICK_KEYS = 1002;
@@ -144,7 +144,7 @@ public final class LauncherActivity extends Activity {
         card.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("First launch: select your .nsp game dump and prod.keys");
+        subtitle.setText("First launch: select your .nsp or .xci game dump and prod.keys");
         subtitle.setTextColor(0xFF9AA7BD);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         subtitle.setPadding(0, dp(4), 0, dp(14));
@@ -154,7 +154,7 @@ public final class LauncherActivity extends Activity {
         LinearLayout r1 = new LinearLayout(this);
         r1.setOrientation(LinearLayout.HORIZONTAL);
         r1.setGravity(Gravity.CENTER_VERTICAL);
-        pickNspBtn = makeButton("Select NSP", 0xFF28354A);
+        pickNspBtn = makeButton("Select NSP / XCI", 0xFF28354A);
         pickNspBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { openPicker(REQ_PICK_NSP); }
         });
@@ -340,7 +340,7 @@ public final class LauncherActivity extends Activity {
 
                     byte[] keysBytes = readKeys(pickedKeys);
                     pfd = getContentResolver().openFileDescriptor(pickedNsp, "r");
-                    if (pfd == null) throw new IOException("Failed to open the NSP file.");
+                    if (pfd == null) throw new IOException("Failed to open the NSP/XCI file.");
 
                     errorMsg = NspExtractor.nativeExtract(
                             pfd.getFd(),

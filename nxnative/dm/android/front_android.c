@@ -7,6 +7,9 @@
 //   (KEYCODE_BUTTON_*, sticks, triggers, hat) are each a player of their own, the first one used player 1 (pad_slots.h); touches go to the game's touch screen and
 //   the touch gamepad is player 1's; shaking the device shakes player 1's controller and turning it turns the controller's six-axis sensor (the gyroscope);
 //   leaving and coming back pauses as on iOS.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "dm.h"
 #include "front.h"
 #include "dm_input.h"
@@ -42,6 +45,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -53,7 +57,7 @@ void front_screen_match(int fps) { (void)fps; }
 
 // ---------------- the app ----------------
 static ANativeActivity *g_act;
-static jmethodID g_audio_menu_method;
+static jmethodID g_audio_menu_method, g_driver_picker_method;
 int dm_menu_audio_available(void) { return g_audio_menu_method != NULL; }
 AAssetManager *dm_front_assets(void) { return g_act ? g_act->assetManager : NULL; }   // the APK's assets (overlay_theme.c: the gamepad's theme)
 static pthread_mutex_t g_win_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -255,6 +259,7 @@ JNIEXPORT void JNICALL Java_org_nx2a_ExternalActivity_externalSurface(JNIEnv *en
 void dm_focus_set(int st); void dm_audio_suspend(int on); void guest_clock_freeze_for(int reason, int on); void dm_gfx_suspend(int on);
 // ---- settings (the pause menu's), kept in the files folder as KEY=VALUE lines ----
 static char g_root[512];
+static char g_internal_dir[512];
 static _Atomic int g_set_overlay = 1, g_set_rumble = 1, g_set_fps;   // the gamepad shown; rumble and tap vibration; the frame rate counter (top left)
 static _Atomic int g_set_opacity = 60;   // the gamepad's opacity, percent (OV_OPACITY_MIN..MAX: the menu's Opacity slider)
 static _Atomic int g_set_grid;   // the layout editor's Snap to grid
@@ -295,12 +300,22 @@ static void graphics_diagnostics_start(void) {
 static const int TARGET_FPS[] = {0, 30, 60, 120};
 static _Atomic int g_set_render_scale = 2; // 0=0.50x, 1=0.75x, 2=1.00x of the selected internal resolution
 static _Atomic int g_set_resolution = 1; // 0=1080p, 1=720p, 2=540p, 3=480p, 4=360p, 5=900p
-static _Atomic int g_set_driver = 0;       // 0=System, 1=the Turnip library packaged in this APK
+static _Atomic int g_set_driver = 0;       // 0=System, 1=Turnip (built-in or custom)
 static _Atomic int g_set_fsr;
 static _Atomic int g_set_quality = 2;
 static _Atomic int g_turnip_allowed;
+static _Atomic int g_adrenotools_present;
+static _Atomic int g_drv_ver;
 static long sxsg_cpu_max_mhz(void);
-static char g_turnip_driver[128];          // captured from env.txt before a System selection clears DM_VK_DRIVER
+static uint64_t sxsg_sys_ram_mb(void);
+static char g_turnip_driver[128];          // bundled APK Turnip library name
+static pthread_mutex_t g_drv_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_custom_driver[512];          // selected custom driver absolute .so path (empty when System or built-in Turnip)
+static char g_custom_driver_name[80];
+typedef struct { int kind; char name[80]; char path[512]; } dm_driver_entry;
+#define DRV_MAX 64
+static dm_driver_entry g_drv_list[DRV_MAX];
+static int g_drv_count;
 static const int GAME_RENDER_WIDTHS[6] = {1920, 1280, 960, 854, 640, 1600};
 static const int GAME_RENDER_HEIGHTS[6] = {1080, 720, 540, 480, 360, 900};
 static const char *const RENDER_SCALE_VALUES[3] = {"0.50", "0.75", "1.00"};
@@ -312,22 +327,234 @@ static int turnip_supported_device(void) {
         if (__system_property_get(keys[i], value) <= 0) continue;
         for (char *p = value; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
         if (strstr(value, "adreno") || strstr(value, "freedreno")) return 1;
-        if (strstr(value, "mali") || strstr(value, "vivante") || strstr(value, "powervr")) return 0;
+        if (strstr(value, "mali") || strstr(value, "xclipse") || strstr(value, "vivante") || strstr(value, "powervr")) return 0;
     }
     return 0; // unknown GPUs keep Android's system Vulkan driver
 }
-static void graphics_driver_apply(int use_turnip) {
-    int requested = !!use_turnip;
-    use_turnip = requested && atomic_load(&g_turnip_allowed) && g_turnip_driver[0];
-    if (requested && !use_turnip) LOG("[graphics] bundled Turnip is unavailable for this GPU or APK; using system Vulkan");
-    atomic_store(&g_set_driver, use_turnip);
-    if (use_turnip) {
-        setenv("DM_VK_DRIVER", g_turnip_driver, 1);
-        LOG("[graphics] bundled Turnip selected: %s (restart required)", g_turnip_driver);
-    } else {
-        unsetenv("DM_VK_DRIVER");
-        LOG("[graphics] system Vulkan selected (restart required)");
+static int is_mali_device(void) {
+    char value[PROP_VALUE_MAX] = {0};
+    const char *keys[] = {"ro.hardware.vulkan", "ro.hardware.egl"};
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        value[0] = 0;
+        if (__system_property_get(keys[i], value) <= 0) continue;
+        for (char *p = value; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+        if (strstr(value, "mali")) return 1;
     }
+    return 0;
+}
+static int is_xclipse_device(void) {
+    char value[PROP_VALUE_MAX] = {0};
+    const char *keys[] = {"ro.hardware.vulkan", "ro.hardware.egl"};
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        value[0] = 0;
+        if (__system_property_get(keys[i], value) <= 0) continue;
+        for (char *p = value; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+        if (strstr(value, "xclipse") || strstr(value, "s5e")) return 1;
+    }
+    return 0;
+}
+static void trim_eol(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+}
+static void driver_stem_name(const char *path, char *out, size_t cap) {
+    const char *b = strrchr(path, '/');
+    b = (b && b[1]) ? b + 1 : path;
+    snprintf(out, cap, "%s", b);
+    size_t n = strlen(out);
+    if (n > 3 && !strcmp(out + n - 3, ".so")) out[n - 3] = 0;
+}
+static void json_str_field(const char *buf, const char *key, char *out, size_t cap) {
+    if (!cap) return;
+    out[0] = 0;
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(buf, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '"') return;
+    p++;
+    size_t k = 0;
+    while (*p && *p != '"' && *p != '\r' && *p != '\n' && k + 1 < cap) {
+        if (*p == '\\' && p[1]) p++;
+        out[k++] = *p++;
+    }
+    out[k] = 0;
+}
+static void driver_add_entry(int kind, const char *name, const char *path) {
+    if (g_drv_count >= DRV_MAX) return;
+    for (int i = 0; i < g_drv_count; i++) {
+        if (g_drv_list[i].kind == kind && !strcmp(g_drv_list[i].path, path)) return;
+    }
+    dm_driver_entry *e = &g_drv_list[g_drv_count++];
+    e->kind = kind;
+    snprintf(e->name, sizeof e->name, "%s", name && *name ? name : "Custom");
+    snprintf(e->path, sizeof e->path, "%s", path ? path : "");
+}
+static void driver_scan_dir(const char *dir_path) {
+    if (!dir_path || !*dir_path) return;
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && g_drv_count < DRV_MAX) {
+        if (de->d_name[0] == '.') continue;
+        char entry_path[512];
+        snprintf(entry_path, sizeof entry_path, "%s/%s", dir_path, de->d_name);
+        struct stat st;
+        if (stat(entry_path, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            size_t nl = strlen(de->d_name);
+            if (nl > 3 && !strcasecmp(de->d_name + nl - 3, ".so") && access(entry_path, R_OK) == 0) {
+                char nm[80];
+                driver_stem_name(entry_path, nm, sizeof nm);
+                driver_add_entry(2, nm, entry_path);
+            }
+            continue;
+        }
+        if (!S_ISDIR(st.st_mode)) continue;
+        char name[80] = "", lib[160] = "";
+        char info_path[560];
+        snprintf(info_path, sizeof info_path, "%s/driver.info", entry_path);
+        FILE *inf = fopen(info_path, "r");
+        if (inf) {
+            char ln[256];
+            while (fgets(ln, sizeof ln, inf)) {
+                trim_eol(ln);
+                if (!strncmp(ln, "name=", 5)) snprintf(name, sizeof name, "%s", ln + 5);
+                else if (!strncmp(ln, "lib=", 4)) snprintf(lib, sizeof lib, "%s", ln + 4);
+            }
+            fclose(inf);
+        }
+        if (!lib[0]) {
+            char meta_path[560];
+            snprintf(meta_path, sizeof meta_path, "%s/meta.json", entry_path);
+            FILE *mf = fopen(meta_path, "r");
+            if (mf) {
+                char jbuf[4096];
+                size_t nr = fread(jbuf, 1, sizeof jbuf - 1, mf);
+                fclose(mf);
+                jbuf[nr] = 0;
+                if (!name[0]) json_str_field(jbuf, "name", name, sizeof name);
+                json_str_field(jbuf, "libraryName", lib, sizeof lib);
+            }
+        }
+        if (!lib[0]) {
+            DIR *sd = opendir(entry_path);
+            if (sd) {
+                struct dirent *sde;
+                char first_so[160] = "";
+                while ((sde = readdir(sd)) != NULL) {
+                    size_t sl = strlen(sde->d_name);
+                    if (sl <= 3 || strcasecmp(sde->d_name + sl - 3, ".so")) continue;
+                    if (!first_so[0]) snprintf(first_so, sizeof first_so, "%s", sde->d_name);
+                    if (strcasestr(sde->d_name, "vulkan") || strcasestr(sde->d_name, "freedreno") || strcasestr(sde->d_name, "adreno")) {
+                        snprintf(lib, sizeof lib, "%s", sde->d_name);
+                        break;
+                    }
+                }
+                if (!lib[0] && first_so[0]) snprintf(lib, sizeof lib, "%s", first_so);
+                closedir(sd);
+            }
+        }
+        if (!lib[0]) continue;
+        char full_so[560];
+        snprintf(full_so, sizeof full_so, "%s/%s", entry_path, lib);
+        if (access(full_so, R_OK) != 0) continue;
+        if (!name[0]) snprintf(name, sizeof name, "%s", de->d_name);
+        driver_add_entry(2, name, full_so);
+    }
+    closedir(d);
+}
+static int drv_entry_cmp(const void *a, const void *b) {
+    const dm_driver_entry *da = (const dm_driver_entry *)a, *db = (const dm_driver_entry *)b;
+    return strcasecmp(da->name, db->name);
+}
+static void driver_scan_all(void) {
+    pthread_mutex_lock(&g_drv_mu);
+    g_drv_count = 0;
+    driver_add_entry(0, "System", "");
+    if (atomic_load(&g_turnip_allowed) && g_turnip_driver[0])
+        driver_add_entry(1, "Turnip (built-in)", g_turnip_driver);
+    int fixed = g_drv_count;
+    char dpath[560];
+    if (g_internal_dir[0]) {
+        snprintf(dpath, sizeof dpath, "%s/drivers", g_internal_dir);
+        driver_scan_dir(dpath);
+    }
+    if (g_root[0] && strcmp(g_root, g_internal_dir) != 0) {
+        snprintf(dpath, sizeof dpath, "%s/drivers", g_root);
+        driver_scan_dir(dpath);
+    }
+    if (g_drv_count > fixed + 1)
+        qsort(&g_drv_list[fixed], (size_t)(g_drv_count - fixed), sizeof g_drv_list[0], drv_entry_cmp);
+    if (g_custom_driver[0]) {
+        int found = 0;
+        for (int i = 0; i < g_drv_count; i++) {
+            if (g_drv_list[i].kind == 2 && !strcmp(g_drv_list[i].path, g_custom_driver)) {
+                snprintf(g_custom_driver_name, sizeof g_custom_driver_name, "%s", g_drv_list[i].name);
+                found = 1;
+                break;
+            }
+        }
+        if (!found && !g_custom_driver_name[0])
+            driver_stem_name(g_custom_driver, g_custom_driver_name, sizeof g_custom_driver_name);
+    }
+    pthread_mutex_unlock(&g_drv_mu);
+}
+static void graphics_driver_select(int use_custom_or_turnip, const char *custom_path, const char *custom_name) {
+    if (custom_path && custom_path[0]) {
+        if (!atomic_load(&g_adrenotools_present) || access(custom_path, R_OK) != 0) {
+            LOG("[graphics] custom Vulkan driver unavailable (%s); using system Vulkan", custom_path);
+            use_custom_or_turnip = 0;
+            custom_path = NULL;
+        }
+    }
+    pthread_mutex_lock(&g_drv_mu);
+    if (use_custom_or_turnip && custom_path && custom_path[0]) {
+        snprintf(g_custom_driver, sizeof g_custom_driver, "%s", custom_path);
+        if (custom_name && custom_name[0]) snprintf(g_custom_driver_name, sizeof g_custom_driver_name, "%s", custom_name);
+        else driver_stem_name(custom_path, g_custom_driver_name, sizeof g_custom_driver_name);
+        atomic_store(&g_set_driver, 1);
+        setenv("DM_VK_DRIVER", g_custom_driver, 1);
+        LOG("[graphics] custom Vulkan driver selected: %s (%s) (restart required)", g_custom_driver_name, g_custom_driver);
+    } else {
+        g_custom_driver[0] = 0;
+        g_custom_driver_name[0] = 0;
+        int use_turnip = !!use_custom_or_turnip && atomic_load(&g_turnip_allowed) && g_turnip_driver[0];
+        if (use_custom_or_turnip && !use_turnip)
+            LOG("[graphics] bundled Turnip is unavailable for this GPU or APK; using system Vulkan");
+        atomic_store(&g_set_driver, use_turnip);
+        if (use_turnip) {
+            setenv("DM_VK_DRIVER", g_turnip_driver, 1);
+            LOG("[graphics] bundled Turnip selected: %s (restart required)", g_turnip_driver);
+        } else {
+            unsetenv("DM_VK_DRIVER");
+            LOG("[graphics] system Vulkan selected (restart required)");
+        }
+    }
+    pthread_mutex_unlock(&g_drv_mu);
+    atomic_fetch_add(&g_drv_ver, 1);
+}
+static void graphics_driver_apply(int use_turnip) {
+    graphics_driver_select(use_turnip, NULL, NULL);
+}
+void dm_driver_label(char *out, int cap) {
+    if (!out || cap <= 0) return;
+    if (!atomic_load(&g_adrenotools_present)) { snprintf(out, (size_t)cap, "System only"); return; }
+    if (!atomic_load(&g_set_driver)) { snprintf(out, (size_t)cap, "System"); return; }
+    pthread_mutex_lock(&g_drv_mu);
+    if (g_custom_driver[0]) {
+        snprintf(out, (size_t)cap, "%s", g_custom_driver_name[0] ? g_custom_driver_name : "Custom");
+    } else if (atomic_load(&g_turnip_allowed)) {
+        snprintf(out, (size_t)cap, "Turnip");
+    } else {
+        snprintf(out, (size_t)cap, "System");
+    }
+    pthread_mutex_unlock(&g_drv_mu);
 }
 static void graphics_settings_apply(int apply_live) {
     int ri = atomic_load(&g_set_resolution), si = atomic_load(&g_set_render_scale);
@@ -389,38 +616,52 @@ static void graphics_quality_init(int quality_setting) {
         graphics_quality_apply(p, 0);
     } else {
         long max_mhz = sxsg_cpu_max_mhz();
-        int def_preset = (max_mhz > 0 && max_mhz < 2600) ? 0
+        int def_preset = (sxsg_sys_ram_mb() <= 4608ull || is_mali_device() || (max_mhz > 0 && max_mhz < 2600)) ? 0
+                       : is_xclipse_device() ? 1
                        : (max_mhz > 0 && max_mhz < 3150) ? 1
                        : 2;
         graphics_quality_apply(def_preset, 0);
     }
 }
+static int pad_labels(void);
+static void settings_save(void);
 static void settings_load(void) {
-    const char *packaged_driver = getenv("DM_VK_DRIVER");
-    if (!packaged_driver || !*packaged_driver) {
+    const char *env_driver = getenv("DM_VK_DRIVER");
+    const char *packaged_driver = (env_driver && env_driver[0] && env_driver[0] != '/') ? env_driver : NULL;
+    int has_adrenotools = 0;
+    {
         Dl_info di;
         if (dladdr((void *)settings_load, &di) && di.dli_fname && strrchr(di.dli_fname, '/')) {
             char dir[512], at_path[560], drv_path[560];
             snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(di.dli_fname, '/') - di.dli_fname), di.dli_fname);
             snprintf(at_path, sizeof at_path, "%s/libadrenotools.so", dir);
-            snprintf(drv_path, sizeof drv_path, "%s/libvulkan_freedreno.so", dir);
-            if (!access(at_path, R_OK) && !access(drv_path, R_OK)) packaged_driver = "libvulkan_freedreno.so";
+            has_adrenotools = (access(at_path, R_OK) == 0);
+            if (!packaged_driver) {
+                snprintf(drv_path, sizeof drv_path, "%s/libvulkan_freedreno.so", dir);
+                if (has_adrenotools && !access(drv_path, R_OK)) packaged_driver = "libvulkan_freedreno.so";
+            }
         }
     }
+    atomic_store(&g_adrenotools_present, has_adrenotools);
     snprintf(g_turnip_driver, sizeof g_turnip_driver, "%s", packaged_driver ? packaged_driver : "");
-    atomic_store(&g_turnip_allowed, g_turnip_driver[0] && turnip_supported_device());
+    atomic_store(&g_turnip_allowed, has_adrenotools && g_turnip_driver[0] && turnip_supported_device());
     int driver_setting = -1; // absent means use the APK's packaged driver when this GPU supports it
     int fsr_setting = -1, graphics_setting = -1, legacy_quality = -1, res_setting = -1;
-    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[128];
+    char custom_setting[512] = "";
+    char p[600]; snprintf(p, sizeof p, "%s/settings.txt", g_root); FILE *f = fopen(p, "r"); char line[600];
     if (!f) {
         long max_mhz = sxsg_cpu_max_mhz();
-        if (max_mhz > 0 && max_mhz < 2600) atomic_store(&g_set_resolution, 2);
-        graphics_driver_apply(atomic_load(&g_turnip_allowed));
+        if (sxsg_sys_ram_mb() <= 4608ull || is_mali_device()) atomic_store(&g_set_resolution, 3);
+        else if (is_xclipse_device() || (max_mhz > 0 && max_mhz < 2600)) atomic_store(&g_set_resolution, 2);
+        if (env_driver && env_driver[0] == '/' && access(env_driver, R_OK) == 0 && has_adrenotools)
+            graphics_driver_select(1, env_driver, NULL);
+        else
+            graphics_driver_apply(atomic_load(&g_turnip_allowed));
+        driver_scan_all();
         graphics_fsr_init(-1);
         graphics_quality_init(-1);
         graphics_settings_apply(0);
-        return;
-    }
+    } else {
     while (fgets(line, sizeof line, f)) { int v; if (sscanf(line, "overlay=%d", &v) == 1) atomic_store(&g_set_overlay, v != 0); else if (sscanf(line, "rumble=%d", &v) == 1) atomic_store(&g_set_rumble, v != 0);
         else if (sscanf(line, "fps=%d", &v) == 1) atomic_store(&g_set_fps, v != 0);
         else if (sscanf(line, "graphics_diagnostics=%d", &v) == 1) atomic_store(&g_graphics_diagnostics, v == 1);
@@ -447,6 +688,10 @@ static void settings_load(void) {
             atomic_store(&g_set_render_scale, v < 0 ? 2 : v > 2 ? 2 : v);
         }
         else if (sscanf(line, "driver=%d", &v) == 1) driver_setting = v != 0;
+        else if (!strncmp(line, "custom_driver=", 14)) {
+            snprintf(custom_setting, sizeof custom_setting, "%s", line + 14);
+            trim_eol(custom_setting);
+        }
         else if (sscanf(line, "fsr=%d", &v) == 1) fsr_setting = v < 0 ? 0 : v > 2 ? 2 : v;
         else if (sscanf(line, "graphics=%d", &v) == 1) graphics_setting = v < 0 ? 0 : v > 2 ? 2 : v;
         else if (sscanf(line, "quality=%d", &v) == 1) legacy_quality = (v != 0);
@@ -470,12 +715,42 @@ static void settings_load(void) {
     if (res_setting >= 0) atomic_store(&g_set_resolution, res_setting);
     else {
         long max_mhz = sxsg_cpu_max_mhz();
-        if (max_mhz > 0 && max_mhz < 2600) atomic_store(&g_set_resolution, 2);
+        if (sxsg_sys_ram_mb() <= 4608ull || is_mali_device()) atomic_store(&g_set_resolution, 3);
+        else if (is_xclipse_device() || (max_mhz > 0 && max_mhz < 2600)) atomic_store(&g_set_resolution, 2);
     }
-    graphics_driver_apply(driver_setting < 0 ? atomic_load(&g_turnip_allowed) : driver_setting);
+    if (driver_setting == 1 && custom_setting[0] && access(custom_setting, R_OK) == 0 && has_adrenotools)
+        graphics_driver_select(1, custom_setting, NULL);
+    else if (driver_setting < 0 && env_driver && env_driver[0] == '/' && access(env_driver, R_OK) == 0 && has_adrenotools)
+        graphics_driver_select(1, env_driver, NULL);
+    else
+        graphics_driver_apply(driver_setting < 0 ? atomic_load(&g_turnip_allowed) : driver_setting);
+    driver_scan_all();
     graphics_fsr_init(fsr_setting);
     graphics_quality_init(graphics_setting >= 0 ? graphics_setting : legacy_quality >= 0 ? (legacy_quality ? 1 : 2) : -1);
     graphics_settings_apply(0);
+    }
+    setenv("DM_PAD_LABEL", pad_labels() ? "1" : "0", 1);
+
+    const char *active_drv = getenv("DM_VK_DRIVER");
+    if (active_drv && *active_drv) {
+        char guard[600];
+        snprintf(guard, sizeof guard, "%s/.driver_boot_pending", g_root);
+        if (access(guard, F_OK) == 0) {
+            unlink(guard);
+            LOG("[RED] [graphics] previous custom Vulkan driver failed to initialize; reverting to System Vulkan");
+            graphics_driver_apply(0);
+            settings_save();
+        } else {
+            FILE *gf = fopen(guard, "w");
+            if (gf) {
+                fputs(active_drv, gf);
+                fclose(gf);
+                setenv("DM_VK_DRIVER_GUARD", guard, 1);
+            }
+        }
+    } else {
+        unsetenv("DM_VK_DRIVER_GUARD");
+    }
 }
 static void settings_save(void) {
     char p[600], tmp[610]; snprintf(p, sizeof p, "%s/settings.txt", g_root); snprintf(tmp, sizeof tmp, "%s.new", p);
@@ -485,6 +760,9 @@ static void settings_save(void) {
     fprintf(f, "graphics_diagnostics=%d\n", atomic_load(&g_graphics_diagnostics));
     fprintf(f, "render_scale=%d\n", atomic_load(&g_set_render_scale));
     fprintf(f, "driver=%d\n", atomic_load(&g_set_driver));
+    pthread_mutex_lock(&g_drv_mu);
+    if (g_custom_driver[0]) fprintf(f, "custom_driver=%s\n", g_custom_driver);
+    pthread_mutex_unlock(&g_drv_mu);
     fprintf(f, "fsr=%d\n", atomic_load(&g_set_fsr));
     fprintf(f, "graphics=%d\n", atomic_load(&g_set_quality));
     int target = atomic_load(&g_target_fps);
@@ -649,22 +927,17 @@ static int pad_dev_kind(int id) {
     (*E)->DeleteLocalRef(E, d);
     return bad ? -2 : !virt && ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD || (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK);
 }
-// A physical controller's face buttons by their label (an Xbox controller's A is the game's A) instead of by their position: the game's own prompts name the button
-// (A to confirm, B to go back), which an Xbox controller's labels match and its positions do not. Label or position is a property of the player's controller, not of
-// the game, so it is the pause menu's Face buttons row (settings.txt labels=, kept per device), or until the player chooses there DM_PAD_LABEL=1 in env.txt
-// (DM_PAD_XBOX=1, its first name, still counts). Only a controller is remapped: the on-screen gamepad sends the game's buttons as they are (the Switch layout,
-// with A, B, X and Y on the buttons, as the prompts name them). The row changes it at once: the menu's own A and B follow it
+// Nintendo vs Xbox face-button labels in the pause menu's Face buttons row (settings.txt labels=, kept per device; or DM_PAD_LABEL=1 / DM_PAD_XBOX=1).
+// Positional Xbox mapping keeps bottom=DM_BTN_B (Jump + Xbox Confirm), right=DM_BTN_A (Slide + Xbox Cancel), left=DM_BTN_Y (Homing), top=DM_BTN_X (Spear) for touch and controllers.
 static int pad_labels(void) {
-    int s = atomic_load(&g_set_labels); if (s >= 0) return s;
+    int s = atomic_load(&g_set_labels); if (s >= 0) return s != 0;
     static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_PAD_LABEL"); if (!e) e = getenv("DM_PAD_XBOX"); on = e && atoi(e) ? 1 : 0; }
+    if (on < 0) { const char *e = getenv("DM_PAD_LABEL"); if (!e) e = getenv("DM_PAD_XBOX"); on = e && atoi(e) != 0; }
     return on;
 }
-static uint64_t key_bit(int32_t k) {   // Nintendo layout by position: the bottom face button is B, the right one A (as the iOS front end maps)
-    if (pad_labels()) switch (k) {   // by label instead: A is A, B is B, X is X, Y is Y (the pause menu and the text entry follow it: A confirms, B erases)
-    case AKEYCODE_BUTTON_A: return DM_BTN_A; case AKEYCODE_BUTTON_B: return DM_BTN_B; case AKEYCODE_BUTTON_X: return DM_BTN_X; case AKEYCODE_BUTTON_Y: return DM_BTN_Y;
-    default: break;
-    }
+int dm_overlay_xbox_layout(void) { return pad_labels(); }
+int dm_overlay_swap_abxy(void) { return 0; }
+static uint64_t key_bit(int32_t k) {
     switch (k) {
     case AKEYCODE_BUTTON_A: return DM_BTN_B; case AKEYCODE_BUTTON_B: return DM_BTN_A; case AKEYCODE_BUTTON_X: return DM_BTN_Y; case AKEYCODE_BUTTON_Y: return DM_BTN_X;
     case AKEYCODE_BUTTON_L1: return DM_BTN_L; case AKEYCODE_BUTTON_R1: return DM_BTN_R; case AKEYCODE_BUTTON_L2: return DM_BTN_ZL; case AKEYCODE_BUTTON_R2: return DM_BTN_ZR;
@@ -783,6 +1056,7 @@ int64_t dm_overlay_pressed(int ctl, uint64_t bit) {
     if (OV_CTLS[ctl].kind == OV_BUTTON) {
         bit = OV_CTLS[ctl].btn;
         if (bit == DM_BTN_ZR && dm_overlay_legacy_touch()) bit = DM_BTN_Y;
+        else bit = ov_xbox_swap_bits(bit);
     }
     return bit && bit < 1u << 16 ? atomic_load(&g_press_t[__builtin_ctzll(bit)]) : 0;
 }
@@ -1254,7 +1528,7 @@ int dm_menu_state(void) {
     if (atomic_load(&g_sp_on)) return OVS_ST | (atomic_load(&g_sp_hi) + 1) << 4 | (atomic_load(&g_sp_ver) & 255) << 20;
     int tab = atomic_load(&g_menu_tab);
     return atomic_load(&g_set_overlay) | atomic_load(&g_set_rumble) << 1 | (dm_opmode() != 0) << 2 | atomic_load(&g_set_fps) << 3 | (atomic_load(&g_menu_hi) + 1) << 4 |
-           (tab & 1) << 8 | (tab & 2) << 18 | atomic_load(&g_target_fps) << 29 | (tab == 2 ? ((atomic_load(&g_set_fsr) & 3) << OVM_FSR_SHIFT) | ((atomic_load(&g_set_quality) & 3) << OVM_QUALITY_SHIFT) : atomic_load(&g_set_opacity) << 9) | (tab == 2 ? ((atomic_load(&g_set_render_scale) & 3) << 20 | (atomic_load(&g_set_driver) & 1) << 22 | (atomic_load(&g_set_resolution) & 7) << OVM_RESOLUTION_SHIFT | atomic_load(&g_turnip_allowed) << 27 | atomic_load(&g_graphics_diagnostics) << OVM_DIAGNOSTICS_BIT) : (atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24)) | (tab == 0 ? (atomic_load(&g_set_scheme) & 3) << 26 : 0) | pad_labels() << 28;
+           (tab & 1) << 8 | (tab & 2) << 18 | atomic_load(&g_target_fps) << 29 | (tab == 2 ? ((atomic_load(&g_set_fsr) & 3) << OVM_FSR_SHIFT) | ((atomic_load(&g_set_quality) & 3) << OVM_QUALITY_SHIFT) | ((atomic_load(&g_drv_ver) & 7) << 13) : atomic_load(&g_set_opacity) << 9) | (tab == 2 ? ((atomic_load(&g_set_render_scale) & 3) << 20 | (atomic_load(&g_set_driver) & 1) << 22 | (atomic_load(&g_set_resolution) & 7) << OVM_RESOLUTION_SHIFT | (atomic_load(&g_adrenotools_present) || atomic_load(&g_turnip_allowed)) << 27 | atomic_load(&g_graphics_diagnostics) << OVM_DIAGNOSTICS_BIT) : tab == 1 ? (atomic_load(&g_sv_st) << 20 | (atomic_load(&g_sv_n) & 15) << 24) : 0) | (tab == 0 ? (atomic_load(&g_set_scheme) & 3) << 26 : 0) | pad_labels() << 28;
 }
 int dm_overlay_fps(void) { return atomic_load(&g_set_fps) && !atomic_load(&g_menu); }   // gfx_vk_present.c draws the counter (not while the menu holds the game)
 static void menu_open(int hi) {
@@ -1277,15 +1551,15 @@ static void menu_close(void) {
     if (!atomic_exchange(&g_menu, 0)) return;
     g_menu_ptr = -1; atomic_store(&g_menu_t, 0);
     hold_sync(); dm_haptics_suspend(4, 0); dm_overlay_redraw();
-    LOG("[menu] closed: the game goes on (gamepad %s, opacity %d%%, rumble %s, face buttons by %s, frame rate %s, %s)", atomic_load(&g_set_overlay) ? "on" : "off", atomic_load(&g_set_opacity),
-        atomic_load(&g_set_rumble) ? "on" : "off", pad_labels() ? "label" : "position", atomic_load(&g_set_fps) ? "shown" : "hidden", dm_opmode() ? "docked" : "handheld");
+    LOG("[menu] closed: the game goes on (gamepad %s, opacity %d%%, rumble %s, face buttons %s, frame rate %s, %s)", atomic_load(&g_set_overlay) ? "on" : "off", atomic_load(&g_set_opacity),
+        atomic_load(&g_set_rumble) ? "on" : "off", pad_labels() ? "Xbox" : "Nintendo", atomic_load(&g_set_fps) ? "shown" : "hidden", dm_opmode() ? "docked" : "handheld");
 }
 static void menu_opacity(int v) {   // the slider: a new value is drawn at once and saved when the finger lifts (menu_touch) or with each controller step
     v = v < OV_OPACITY_MIN ? OV_OPACITY_MIN : v > OV_OPACITY_MAX ? OV_OPACITY_MAX : v;
     if (atomic_exchange(&g_set_opacity, v) != v) { dm_haptics_android_tap(); dm_overlay_redraw(); }
 }
 static void menu_tab(int t) { t = (t % OVM_TABS + OVM_TABS) % OVM_TABS; if (atomic_exchange(&g_menu_tab, t) != t) dm_haptics_android_tap(); dm_overlay_redraw(); }
-static void ed_open(void); static void sp_open(void); static void save_export(void);
+static void ed_open(void); static void sp_open(void); static void dp_open(void); static void save_export(void);
 static void menu_audio(void) {
     if (!g_act || !g_act->vm || !g_act->clazz || !g_audio_menu_method) return;
     JNIEnv *e = NULL; int attached = 0;
@@ -1346,14 +1620,18 @@ static void menu_do(int item) {
         settings_save();
     }
     else if (item == OVM_DRIVER) {
-        if (!atomic_load(&g_turnip_allowed)) LOG("[graphics] custom Turnip driver is limited to detected Adreno GPUs; system driver remains selected");
-        else {
-            graphics_driver_apply(!atomic_load(&g_set_driver));
-            settings_save();
-        }
+        if (!atomic_load(&g_adrenotools_present)) LOG("[graphics] libadrenotools is unavailable in this APK; system driver remains selected");
+        else { dm_haptics_android_tap(); dp_open(); return; }
     }
     else if (item == OVM_MODE) { static const int next_res[6] = {5, 2, 3, 4, 0, 1}; int cur = atomic_load(&g_set_resolution); atomic_store(&g_set_resolution, next_res[(cur >= 0 && cur < 6) ? cur : 0]); graphics_settings_apply(1); settings_save(); }
-    else if (item == OVM_PAD) { atomic_store(&g_set_labels, !pad_labels()); settings_save(); }   // at once (pad_labels)
+    else if (item == OVM_PAD) {
+        int nx = !pad_labels();
+        atomic_store(&g_set_labels, nx);
+        setenv("DM_PAD_LABEL", nx ? "1" : "0", 1);
+        dm_game_pad_layout_patch(nx);
+        atomic_fetch_add(&g_cust_ver, 1);
+        settings_save();
+    }
     else if (item == OVM_SCHEME) { atomic_store(&g_set_scheme, (atomic_load(&g_set_scheme) + 1) % 3); settings_save(); }
     else if (item == OVM_TAB) { menu_tab(atomic_load(&g_menu_tab) + 1); return; }
     else if (item == OVM_EDIT) { dm_haptics_android_tap(); ed_open(); return; }
@@ -1405,8 +1683,11 @@ static void menu_key(uint64_t bit) {   // a controller key pressed while the men
         menu_tab(tab + (bit == DM_BTN_L || bit == DM_BTN_ZL ? -1 : 1));
         if (hi > 0 && ov_menu_item(atomic_load(&g_menu_tab), hi) < 0) atomic_store(&g_menu_hi, OVM_ROWS - 1);   // (the other tab has fewer rows)
     }
-    else if (bit == DM_BTN_A) menu_do(hi < 0 ? OVM_RESUME : item);
-    else if (bit == DM_BTN_B || bit == DM_BTN_PLUS) menu_close();
+    else {
+        uint64_t ok = pad_labels() ? DM_BTN_B : DM_BTN_A, back = pad_labels() ? DM_BTN_A : DM_BTN_B;
+        if (bit == ok) menu_do(hi < 0 ? OVM_RESUME : item);
+        else if (bit == back || bit == DM_BTN_PLUS) menu_close();
+    }
 }
 
 // ---- the save manager (saves_android.c): Export save copies the game's committed save to the files folder's saves/ on a thread of its own (the row shows it
@@ -1415,8 +1696,9 @@ static void menu_key(uint64_t bit) {   // a controller key pressed while the men
 // game runs) and the app ends, as the panel says. A controller: up and down choose, A does, B goes back; a finger taps a row, or outside the panel to go back ----
 #define SP_MAX 64
 #define SP_PER (OVM_ROWS - 2)
+#define DP_PER (OVM_ROWS - 3)
 static pthread_mutex_t g_sp_mu = PTHREAD_MUTEX_INITIALIZER;   // the picker's list and the export's note
-static struct { int n, page, confirm, closing, ptr, row; dm_save_entry e[SP_MAX], pick; } g_sp = {.ptr = -1};
+static struct { int mode, n, page, confirm, closing, ptr, row; dm_save_entry e[SP_MAX], pick; char note[40]; } g_sp = {.ptr = -1};
 static char g_sv_note[96];
 int dm_save_note(char *out, int cap) { pthread_mutex_lock(&g_sp_mu); snprintf(out, (size_t)cap, "%s", g_sv_note); pthread_mutex_unlock(&g_sp_mu); return atomic_load(&g_sv_st); }
 static void *export_run(void *a) {
@@ -1430,24 +1712,90 @@ static void save_export(void) {
     if (pthread_create(&t, NULL, export_run, NULL)) { atomic_store(&g_sv_st, OVX_FAILED); LOG("[RED] [saves] cannot start the export"); } else pthread_detach(t);
 }
 static void sp_changed(void) { atomic_fetch_add(&g_sp_ver, 1); dm_overlay_redraw(); }
-static int sp_on_page(void) { int k = g_sp.n - g_sp.page * SP_PER; return k < 0 ? 0 : k > SP_PER ? SP_PER : k; }   // the caller holds g_sp_mu
+static int sp_per(void) { return g_sp.mode == 1 ? DP_PER : SP_PER; }
+static int sp_total(void) { return g_sp.mode == 1 ? g_drv_count : g_sp.n; }
+static int sp_on_page(void) { int p = sp_per(), k = sp_total() - g_sp.page * p; return k < 0 ? 0 : k > p ? p : k; }   // the caller holds g_sp_mu
 static int sp_selectable(int row) {   // the rows a controller and a finger can choose
     pthread_mutex_lock(&g_sp_mu);
-    int ok = g_sp.closing ? 0 : g_sp.confirm ? row == OVM_ROWS - 2 || row == OVM_ROWS - 1 : (row >= 1 && row <= sp_on_page()) || row == OVM_ROWS - 1;
+    int ok;
+    if (g_sp.mode == 1) {
+        ok = (row >= 1 && row <= sp_on_page()) || (g_driver_picker_method != NULL && row == OVM_ROWS - 2) || row == OVM_ROWS - 1;
+    } else {
+        ok = g_sp.closing ? 0 : g_sp.confirm ? row == OVM_ROWS - 2 || row == OVM_ROWS - 1 : (row >= 1 && row <= sp_on_page()) || row == OVM_ROWS - 1;
+    }
     pthread_mutex_unlock(&g_sp_mu); return ok;
 }
 static void sp_open(void) {
     pthread_mutex_lock(&g_sp_mu);
-    int n = g_sp.n = dm_saves_list(g_sp.e, SP_MAX); g_sp.page = g_sp.confirm = g_sp.closing = 0; g_sp.ptr = -1;
+    g_sp.mode = 0; int n = g_sp.n = dm_saves_list(g_sp.e, SP_MAX); g_sp.page = g_sp.confirm = g_sp.closing = 0; g_sp.ptr = -1; g_sp.note[0] = 0;
     pthread_mutex_unlock(&g_sp_mu);
     atomic_store(&g_sp_hi, n ? 1 : OVM_ROWS - 1); atomic_store(&g_sp_on, 1); sp_changed();
     LOG("[saves] picker opened: %d saves in %s", n, dm_saves_dir());
 }
+static int driver_is_selected(const dm_driver_entry *e) {
+    int on = atomic_load(&g_set_driver);
+    if (e->kind == 0) return !on;
+    if (e->kind == 1) return on && !g_custom_driver[0];
+    return on && g_custom_driver[0] && !strcmp(g_custom_driver, e->path);
+}
+static void dp_open(void) {
+    driver_scan_all();
+    pthread_mutex_lock(&g_drv_mu);
+    int cnt = g_drv_count, hi = 1;
+    for (int i = 0; i < cnt && i < DP_PER; i++) {
+        if (driver_is_selected(&g_drv_list[i])) { hi = 1 + i; break; }
+    }
+    pthread_mutex_unlock(&g_drv_mu);
+    pthread_mutex_lock(&g_sp_mu);
+    g_sp.mode = 1; g_sp.n = cnt; g_sp.page = g_sp.confirm = g_sp.closing = 0; g_sp.ptr = -1; g_sp.note[0] = 0;
+    pthread_mutex_unlock(&g_sp_mu);
+    atomic_store(&g_sp_hi, cnt ? hi : OVM_ROWS - 1); atomic_store(&g_sp_on, 1); sp_changed();
+    LOG("[graphics] driver picker opened (%d drivers)", cnt);
+}
+static void menu_driver_pick(void) {
+    if (!g_act || !g_act->vm || !g_act->clazz || !g_driver_picker_method) return;
+    JNIEnv *e = NULL; int attached = 0;
+    if ((*g_act->vm)->GetEnv(g_act->vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) {
+        if ((*g_act->vm)->AttachCurrentThread(g_act->vm, &e, NULL) != JNI_OK) return;
+        attached = 1;
+    }
+    (*e)->CallVoidMethod(e, g_act->clazz, g_driver_picker_method);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); LOG("[graphics] driver picker failed"); }
+    if (attached) (*g_act->vm)->DetachCurrentThread(g_act->vm);
+}
+JNIEXPORT void JNICALL Java_org_nx2a_GameActivity_nativeOnDriverImported(JNIEnv *env, jclass cls, jstring jpath, jstring jname, jstring jerr) {
+    (void)cls;
+    const char *path = jpath ? (*env)->GetStringUTFChars(env, jpath, NULL) : NULL;
+    const char *name = jname ? (*env)->GetStringUTFChars(env, jname, NULL) : NULL;
+    const char *err = jerr ? (*env)->GetStringUTFChars(env, jerr, NULL) : NULL;
+    if ((!err || !*err) && path && *path) {
+        driver_scan_all();
+        graphics_driver_select(1, path, name);
+        settings_save();
+        pthread_mutex_lock(&g_sp_mu);
+        if (g_sp.mode == 1) {
+            g_sp.n = g_drv_count;
+            snprintf(g_sp.note, sizeof g_sp.note, "Restart to apply");
+        }
+        pthread_mutex_unlock(&g_sp_mu);
+        sp_changed();
+    } else {
+        LOG("[RED] [graphics] custom driver import failed: %s", (err && *err) ? err : "unknown error");
+        pthread_mutex_lock(&g_sp_mu);
+        if (g_sp.mode == 1) snprintf(g_sp.note, sizeof g_sp.note, "Import failed");
+        pthread_mutex_unlock(&g_sp_mu);
+        sp_changed();
+    }
+    if (path) (*env)->ReleaseStringUTFChars(env, jpath, path);
+    if (name) (*env)->ReleaseStringUTFChars(env, jname, name);
+    if (err) (*env)->ReleaseStringUTFChars(env, jerr, err);
+}
 static void sp_back(void) {   // the confirmation → the list → the menu (nothing once the import is under way)
-    pthread_mutex_lock(&g_sp_mu); int closing = g_sp.closing, confirm = g_sp.confirm; if (!closing) g_sp.confirm = 0; g_sp.ptr = -1; pthread_mutex_unlock(&g_sp_mu);
+    pthread_mutex_lock(&g_sp_mu); int closing = g_sp.closing, confirm = g_sp.mode == 0 ? g_sp.confirm : 0; if (!closing) g_sp.confirm = 0; g_sp.ptr = -1; pthread_mutex_unlock(&g_sp_mu);
     if (closing) return;
     dm_haptics_android_tap();
     if (confirm) { atomic_store(&g_sp_hi, 1); sp_changed(); return; }
+    pthread_mutex_lock(&g_sp_mu); g_sp.mode = 0; g_sp.note[0] = 0; pthread_mutex_unlock(&g_sp_mu);
     atomic_store(&g_sp_on, 0); atomic_store(&g_menu_hi, -1); dm_overlay_redraw();
 }
 static void *sp_end(void *a) {   // the panel's note shows for a moment, then the app ends; the next start imports the save (saves_android.c dm_saves_start)
@@ -1458,6 +1806,31 @@ static void sp_do(int row) {
     dm_haptics_android_tap();
     if (row == OVM_ROWS - 1) { sp_back(); return; }
     pthread_mutex_lock(&g_sp_mu);
+    int mode = g_sp.mode;
+    if (mode == 1) {
+        if (row == OVM_ROWS - 2) {
+            pthread_mutex_unlock(&g_sp_mu);
+            menu_driver_pick();
+            return;
+        }
+        int idx = g_sp.page * DP_PER + row - 1;
+        pthread_mutex_unlock(&g_sp_mu);
+        dm_driver_entry picked = {0};
+        pthread_mutex_lock(&g_drv_mu);
+        int valid = (idx >= 0 && idx < g_drv_count);
+        if (valid) picked = g_drv_list[idx];
+        pthread_mutex_unlock(&g_drv_mu);
+        if (!valid) return;
+        if (picked.kind == 0) graphics_driver_select(0, NULL, NULL);
+        else if (picked.kind == 1) graphics_driver_select(1, NULL, NULL);
+        else graphics_driver_select(1, picked.path, picked.name);
+        settings_save();
+        pthread_mutex_lock(&g_sp_mu);
+        snprintf(g_sp.note, sizeof g_sp.note, "Restart to apply");
+        pthread_mutex_unlock(&g_sp_mu);
+        sp_changed();
+        return;
+    }
     if (!g_sp.confirm) { g_sp.pick = g_sp.e[g_sp.page * SP_PER + row - 1]; g_sp.confirm = 1; pthread_mutex_unlock(&g_sp_mu); atomic_store(&g_sp_hi, OVM_ROWS - 2); sp_changed(); return; }
     char name[64]; snprintf(name, sizeof name, "%s", g_sp.pick.name);
     pthread_mutex_unlock(&g_sp_mu);
@@ -1467,7 +1840,9 @@ static void sp_do(int row) {
     pthread_t t; if (pthread_create(&t, NULL, sp_end, NULL)) sp_end(NULL); else pthread_detach(t);
 }
 static void sp_page(int d) {
-    pthread_mutex_lock(&g_sp_mu); int pages = (g_sp.n + SP_PER - 1) / SP_PER, p = g_sp.page + d, ok = !g_sp.confirm && !g_sp.closing && p >= 0 && p < pages;
+    pthread_mutex_lock(&g_sp_mu);
+    int per = sp_per(), tot = sp_total(), pages = (tot + per - 1) / per, p = g_sp.page + d;
+    int ok = !(g_sp.mode == 0 && (g_sp.confirm || g_sp.closing)) && p >= 0 && p < pages;
     if (ok) g_sp.page = p;
     int k = sp_on_page(); pthread_mutex_unlock(&g_sp_mu);
     if (!ok) return;
@@ -1481,8 +1856,11 @@ static void sp_key(uint64_t bit) {
         if (sp_selectable(hi)) { atomic_store(&g_sp_hi, hi); sp_changed(); }
     } else if (bit == DM_BTN_LEFT || bit == DM_BTN_L || bit == DM_BTN_ZL) sp_page(-1);
     else if (bit == DM_BTN_RIGHT || bit == DM_BTN_R || bit == DM_BTN_ZR) sp_page(1);
-    else if (bit == DM_BTN_A) sp_do(hi);
-    else if (bit == DM_BTN_B) sp_back();
+    else {
+        uint64_t ok = pad_labels() ? DM_BTN_B : DM_BTN_A, back = pad_labels() ? DM_BTN_A : DM_BTN_B;
+        if (bit == ok) sp_do(hi);
+        else if (bit == back) sp_back();
+    }
 }
 static void sp_touch(AInputEvent *e, float W, float H) {   // a row is done when the finger that went down on it lifts there; outside the panel goes back
     int act = AMotionEvent_getAction(e) & AMOTION_EVENT_ACTION_MASK, ai = AMotionEvent_getAction(e) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
@@ -1506,7 +1884,27 @@ int dm_save_rows(ov_srow rows[OVM_ROWS]) {   // (gfx_vk_present.c ov_save_panel)
     if (!atomic_load(&g_sp_on)) return 0;
     memset(rows, 0, sizeof(ov_srow) * OVM_ROWS);
     pthread_mutex_lock(&g_sp_mu);
-    if (g_sp.closing) {
+    if (g_sp.mode == 1) {
+        pthread_mutex_lock(&g_drv_mu);
+        int cnt = g_drv_count, pages = (cnt + DP_PER - 1) / DP_PER, k = sp_on_page();
+        SP_ROW(0, OVS_TITLE, "Vulkan driver (restart)");
+        if (pages > 1) snprintf(rows[0].right, sizeof rows[0].right, "page %d of %d", g_sp.page + 1, pages);
+        else if (g_sp.note[0]) snprintf(rows[0].right, sizeof rows[0].right, "%s", g_sp.note);
+        for (int j = 0; j < k; j++) {
+            const dm_driver_entry *e = &g_drv_list[g_sp.page * DP_PER + j];
+            SP_ROW(1 + j, OVS_ITEM, "%s", e->name);
+            snprintf(rows[1 + j].right, sizeof rows[1 + j].right, "%s",
+                     driver_is_selected(e) ? "Selected" : e->kind == 0 ? "Default" : e->kind == 1 ? "Built-in" : "Custom");
+        }
+        pthread_mutex_unlock(&g_drv_mu);
+        if (g_driver_picker_method != NULL) {
+            SP_ROW(OVM_ROWS - 2, OVS_BUTTON, "Import driver (.zip / .so)");
+        } else {
+            const char *d = strstr(g_root, "Android/data/");
+            SP_ROW(OVM_ROWS - 2, OVS_NOTE, "Drop drivers in %s/drivers", d ? d : g_root);
+        }
+        SP_ROW(OVM_ROWS - 1, OVS_BACK, "Back");
+    } else if (g_sp.closing) {
         SP_ROW(0, OVS_TITLE, "Importing the save"); SP_ROW(1, OVS_ITEM, "%s", g_sp.pick.name); sp_size(rows[1].right, sizeof rows[1].right, &g_sp.pick);
         SP_ROW(2, OVS_NOTE, "The game closes now. Open it again:"); SP_ROW(3, OVS_NOTE, "the save is imported as it starts.");
     } else if (g_sp.confirm) {
@@ -1569,8 +1967,9 @@ static void ed_do(int b) {
     dm_haptics_android_tap(); ed_publish();
 }
 static void ed_key(uint64_t bit) {
-    if (g_ed.prompt) { if (bit == DM_BTN_A) ed_do(OVE_DISCARD); else if (bit == DM_BTN_B) ed_do(OVE_KEEP); return; }
-    if (bit == DM_BTN_PLUS) ed_do(OVE_SAVE); else if (bit == DM_BTN_B) ed_do(OVE_CANCEL);
+    uint64_t ok = pad_labels() ? DM_BTN_B : DM_BTN_A, back = pad_labels() ? DM_BTN_A : DM_BTN_B;
+    if (g_ed.prompt) { if (bit == ok) ed_do(OVE_DISCARD); else if (bit == back) ed_do(OVE_KEEP); return; }
+    if (bit == DM_BTN_PLUS) ed_do(OVE_SAVE); else if (bit == back) ed_do(OVE_CANCEL);
 }
 static void ed_drag(float x, float y, float W, float H) {   // the chosen control's centre follows the finger, kept on the screen
     int l = dm_overlay_layout(); float b[4]; ov_box(&OV_LAYOUTS[l][g_ed.sel], W, H, b);
@@ -1675,13 +2074,14 @@ static int tx_key(AInputEvent *e) {   // every key goes to the entry while it is
     int32_t k = AKeyEvent_getKeyCode(e);
     if (AKeyEvent_getAction(e) != AKEY_EVENT_ACTION_DOWN) return 1;
     uint64_t bit = key_bit(k);
+    uint64_t ok = pad_labels() ? DM_BTN_B : DM_BTN_A, back = pad_labels() ? DM_BTN_A : DM_BTN_B;
     if (k == AKEYCODE_ENTER || k == AKEYCODE_NUMPAD_ENTER || bit == DM_BTN_PLUS) { tx_finish(1); return 1; }
     if (k == AKEYCODE_BACK || k == AKEYCODE_ESCAPE || bit == DM_BTN_MINUS) { tx_finish(0); return 1; }
-    if (bit == DM_BTN_A) { int s; pthread_mutex_lock(&g_tx_mu); s = g_tx.sel; pthread_mutex_unlock(&g_tx_mu); tx_press(s); return 1; }
+    if (bit == ok) { int s; pthread_mutex_lock(&g_tx_mu); s = g_tx.sel; pthread_mutex_unlock(&g_tx_mu); tx_press(s); return 1; }
     pthread_mutex_lock(&g_tx_mu);
     int dx = bit == DM_BTN_LEFT ? -1 : bit == DM_BTN_RIGHT ? 1 : 0, dy = bit == DM_BTN_UP ? -1 : bit == DM_BTN_DOWN ? 1 : 0;
     if (dx || dy) g_tx.sel = ov_kb_move(g_tx.sel, dx, dy);
-    else if (k == AKEYCODE_DEL || bit == DM_BTN_B) { g_tx.n = (int)pf_chop(g_tx.text, (size_t)g_tx.n); }
+    else if (k == AKEYCODE_DEL || bit == back) { g_tx.n = (int)pf_chop(g_tx.text, (size_t)g_tx.n); }
     else if (bit == DM_BTN_Y) g_tx.shift = !g_tx.shift;
     else tx_add(tx_char(k, AKeyEvent_getMetaState(e)));
     pthread_mutex_unlock(&g_tx_mu);
@@ -2159,6 +2559,13 @@ static long sxsg_cpu_max_mhz(void) {
     }
     return hi;
 }
+static uint64_t sxsg_sys_ram_mb(void) {
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+    long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psz > 0) return ((uint64_t)pages * (uint64_t)psz) >> 20;
+#endif
+    return 8192ull;
+}
 static char g_log_dir[512];
 
 static int front_external_media_dir(ANativeActivity *act, char *out, size_t cap) {
@@ -2233,9 +2640,14 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     static int started; if (started++) return;   // a second onCreate (configuration change) keeps the running game
     JNIEnv *env = act->env;
     jclass activity_class = (*env)->GetObjectClass(env, act->clazz);
-    if (activity_class) g_audio_menu_method = (*env)->GetMethodID(env, activity_class, "openAudioMenu", "()V");
-    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (activity_class) {
+        g_audio_menu_method = (*env)->GetMethodID(env, activity_class, "openAudioMenu", "()V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_audio_menu_method = NULL; }
+        g_driver_picker_method = (*env)->GetMethodID(env, activity_class, "openDriverPicker", "()V");
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); g_driver_picker_method = NULL; }
+    }
     if (activity_class) (*env)->DeleteLocalRef(env, activity_class);
+    snprintf(g_internal_dir, sizeof g_internal_dir, "%s", act->internalDataPath ? act->internalDataPath : "");
     snprintf(g_root, sizeof g_root, "%s", act->externalDataPath ? act->externalDataPath : act->internalDataPath);
     if (!front_external_media_dir(act, g_log_dir, sizeof g_log_dir) || access(g_log_dir, W_OK | X_OK) != 0)
         snprintf(g_log_dir, sizeof g_log_dir, "%s", g_root);
@@ -2259,26 +2671,34 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     setenv("DM_THERM_PROF", "1", 0);
 #endif
     if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull) {
-        long max_mhz = sxsg_cpu_max_mhz();
-        int low_clock = max_mhz > 0 && max_mhz < 2600;
         setenv("DM_VK_ZEROCOPY_LAZY", "1", 0);
         setenv("DM_VK_LRZ_TOUCH", "0", 0);
         setenv("DM_VK_SETSPLIT", "1", 0);
+        setenv("DM_VK_FAST_CLEAR", "1", 0);
+        setenv("DM_VK_DROP_UNUSED_DEP", "1", 0);
+        setenv("DM_VK_ORDER_KEEP", "1", 0);
+        setenv("DM_VK_NARROW_OP_BARRIER", "1", 0);
         setenv("DM_VK_CB_DRAWS", "0", 0);
         setenv("DM_VK_FDZ", "0", 0);
         setenv("DM_VK_BC_DRAW", "2", 0);
         setenv("DM_ADAPTIVE_FPS", "0", 0);
         setenv("DM_NVN_CPU_TEX2D_FIRST_USE", "1", 0);
-        setenv("DM_GPU_TURBO", "off", 0);
+        setenv("DM_GPU_TURBO", "0", 0);
         setenv("DM_PIN_REPLAY", "perf", 0);
         setenv("DM_PIN_GUEST", "perf", 0);
         setenv("DM_NVN_ASYNC", "1", 0);
-        setenv("DM_VK_FP16", "2", 0);
-        setenv("DM_VK_FP16_CS", low_clock ? "1" : "0", 0);
+        // Keep compute shaders in FP32: HE2 compute writes world-space debris/skinning buffers and runs slower in mixed FP16 on Adreno.
+        setenv("DM_VK_FP16_CS", "0", 0);
         setenv("DM_SXS_FAST_SSSS", "1", 0);
         setenv("DM_SXS_FAST_AO", "1", 0);
-        setenv("DM_VK_SWAP_IMAGES", "3", 0);
-        setenv("DM_VK_PQ_MAX", "2", 0);
+        if (sxsg_sys_ram_mb() <= 4608ull) {
+            setenv("DM_VK_SWAP_IMAGES", "2", 0);
+            setenv("DM_VK_PQ_MAX", "1", 0);
+            setenv("DM_VK_MEMLOG", "10", 0);
+        } else {
+            setenv("DM_VK_SWAP_IMAGES", "3", 0);
+            setenv("DM_VK_PQ_MAX", (sxsg_sys_ram_mb() <= 6656ull || is_mali_device()) ? "1" : "2", 0);
+        }
         setenv("DM_MOTION", "0", 0);
         setenv("DM_SHAKE_G", "0", 0);
     }
@@ -2336,11 +2756,15 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
           long max_mhz = sxsg_cpu_max_mhz();
           int low_clock = max_mhz > 0 && max_mhz < 2600;
           if (g_program_index == 1) {
+              // Sonic Generations (HE1 forward renderer): relax scalar fragment math cleanly to FP16.
+              setenv("DM_VK_FP16", "1", 0);
               // Sonic Generations: 15-worker-thread engine + 2-texture NVN swapchain.
               // Short spin handoff on flagship SoCs avoids futex stalls without overheating; mid/low SoCs sleep at once.
               setenv("DM_SVC_SPIN", low_clock ? "0" : "1", 0);
               setenv("DM_SVC_SPIN_US", low_clock ? "0" : "8", 0);
           } else {
+              // Shadow Generations: MRT-only fragment FP16 preserves ARK cannon HDR headroom while compute stays in FP32.
+              setenv("DM_VK_FP16", "2", 0);
               // Shadow Generations: 30 worker threads — disable SVC busy-spin.
               setenv("DM_SVC_SPIN", "0", 0);
               setenv("DM_SVC_SPIN_US", "0", 0);
@@ -2349,7 +2773,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
           setenv("DM_QOS_MAP", "1", 0);
           setenv("DM_YIELD_BACKOFF", "250:300", 0);
           setenv("DM_SPIN_POLL", "300", 0);
-          LOG("SXSG CPU max %ld MHz (%s): spin=%s/%s qos_map=%s pin_guest=%s lrz=%s cb_draws=%s pq_max=%s turbo=%s motion=%s shake=%s",
+          LOG("SXSG CPU max %ld MHz (%s): spin=%s/%s qos_map=%s pin_guest=%s lrz=%s cb_draws=%s pq_max=%s turbo=%s fp16=%s fp16_cs=%s motion=%s shake=%s order_keep=%s narrow_op_bar=%s",
               max_mhz, low_clock ? "mid/low" : "flagship",
               getenv("DM_SVC_SPIN") ? getenv("DM_SVC_SPIN") : "1",
               getenv("DM_SVC_SPIN_US") ? getenv("DM_SVC_SPIN_US") : "0",
@@ -2359,8 +2783,12 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
               getenv("DM_VK_CB_DRAWS") ? getenv("DM_VK_CB_DRAWS") : "128",
               getenv("DM_VK_PQ_MAX") ? getenv("DM_VK_PQ_MAX") : "4",
               getenv("DM_GPU_TURBO") ? getenv("DM_GPU_TURBO") : "0",
+              getenv("DM_VK_FP16") ? getenv("DM_VK_FP16") : "1",
+              getenv("DM_VK_FP16_CS") ? getenv("DM_VK_FP16_CS") : "1",
               getenv("DM_MOTION") ? getenv("DM_MOTION") : "1",
-              getenv("DM_SHAKE_G") ? getenv("DM_SHAKE_G") : "1.5");
+              getenv("DM_SHAKE_G") ? getenv("DM_SHAKE_G") : "1.5",
+              getenv("DM_VK_ORDER_KEEP") ? getenv("DM_VK_ORDER_KEEP") : "0",
+              getenv("DM_VK_NARROW_OP_BARRIER") ? getenv("DM_VK_NARROW_OP_BARRIER") : "0");
       }
       // A standalone Program 1 APK and a companion bundled under program1/ both use the same host.
       char id[32]; snprintf(id, sizeof id, "%016llx", (unsigned long long)((DM_GAME_PROGRAM_ID & ~0xfffull) | (unsigned)g_program_index)); setenv("DM_PROGRAM_ID", id, 1);

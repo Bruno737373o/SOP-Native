@@ -246,6 +246,7 @@ static int prepare_draw(int prim, int indexed) {
     if (!begin_pass()) { g_vkst.skip_rt++; return 0; }
     try_fast_load(prim, indexed, var);
     try_drop_unused_depth();
+    try_ds_store_none();
     if (!pass_commit()) { g_vkst.skip_rt++; return 0; }
     if (g_x_tracepass >= 0 && g_sub_pass - 1 == g_x_tracepass) g_tracing = 1;
     uint64_t t0 = tick();

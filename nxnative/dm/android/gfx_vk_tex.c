@@ -10,7 +10,202 @@
 #include "nvn_hmap.h"
 #include <string.h>
 #include <math.h>
+#include <stdatomic.h>
+#include <zlib.h>
+#include <android/asset_manager.h>
 #include "../gfx/tex/nvn_bc.h"
+
+extern __attribute__((weak)) AAssetManager *dm_front_assets(void);
+extern __attribute__((weak)) int dm_overlay_xbox_layout(void);
+
+#define SHADOW_BTNIMG_BYTES 491520u
+#define SONIC_BTNIMG_BYTES  774144u
+#define SONIC_PLT_BAND_BYTES 258048u
+#define SONIC_PLT_PITCH     5376u
+static _Atomic uint32_t g_pad_btnimg_gen = 1;
+static pthread_mutex_t g_btnimg_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_shadow_btnimg_orig;
+static uint8_t *g_sonic_pltf2_orig;
+static uint8_t *g_sonic_pltf2_xbox;
+static uint8_t *g_sonic_xbox_rows;
+
+void vk_tex_pad_layout_changed(void) { atomic_fetch_add(&g_pad_btnimg_gen, 1); }
+
+static uint64_t btnimg_fnv1a64(const uint8_t *p, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static const uint8_t *shadow_xbox_btnimg_bc7(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint8_t *cached = NULL;
+    static int tried = 0;
+    pthread_mutex_lock(&mu);
+    if (!tried) {
+        tried = 1;
+        AAssetManager *am = dm_front_assets ? dm_front_assets() : NULL;
+        AAsset *a = am ? AAssetManager_open(am, "overlay/shadow_xbox_btnimg.bc7.z", AASSET_MODE_BUFFER) : NULL;
+        if (a) {
+            off_t clen = AAsset_getLength(a);
+            const void *cbuf = AAsset_getBuffer(a);
+            if (clen > 0 && cbuf) {
+                uint8_t *raw = malloc(SHADOW_BTNIMG_BYTES);
+                uLongf dst_len = SHADOW_BTNIMG_BYTES;
+                if (raw && uncompress(raw, &dst_len, (const Bytef *)cbuf, (uLong)clen) == Z_OK && dst_len == SHADOW_BTNIMG_BYTES) {
+                    cached = raw;
+                    VKLOG("[input] loaded Xbox button atlas asset (%lu -> %lu bytes BC7)", (unsigned long)clen, (unsigned long)dst_len);
+                } else {
+                    free(raw);
+                    VKLOG("[input] failed to decompress overlay/shadow_xbox_btnimg.bc7.z (len=%ld)", (long)clen);
+                }
+            }
+            AAsset_close(a);
+        }
+    }
+    pthread_mutex_unlock(&mu);
+    return cached;
+}
+
+static int is_shadow_btnimg_candidate(const tex_t *t, const vkimg_t *im) {
+    return im->orig_levels == 1 && im->layers == 1 &&
+           (t->d.format == 0x4d || t->d.format == 0x4e) &&
+           ((t->d.width == 768 && t->d.height == 640) || (t->d.width == 1344 && t->d.height == 576));
+}
+
+// Swap pairs of 96x96 cells (24x24 BC7 blocks = 384 bytes/row across 24 block rows) in-place.
+static void sonic_swap_face_cells(uint8_t *band_top_row, unsigned c0, unsigned c1) {
+    const size_t cell_row_bytes = 24u * 16u;
+    uint8_t tmp[24u * 16u];
+    for (unsigned br = 0; br < 24u; br++) {
+        uint8_t *row = band_top_row + (size_t)br * SONIC_PLT_PITCH;
+        uint8_t *p0 = row + (size_t)c0 * cell_row_bytes;
+        uint8_t *p1 = row + (size_t)c1 * cell_row_bytes;
+        memcpy(tmp, p0, cell_row_bytes);
+        memcpy(p0, p1, cell_row_bytes);
+        memcpy(p1, tmp, cell_row_bytes);
+    }
+}
+
+// g_btnimg_mu held.
+static void sonic_build_pltf2_xbox_locked(void) {
+    if (g_sonic_pltf2_xbox || !g_sonic_pltf2_orig || !g_sonic_xbox_rows) return;
+    uint8_t *xb = malloc(SONIC_BTNIMG_BYTES);
+    if (!xb) return;
+    memcpy(xb, g_sonic_pltf2_orig, SONIC_BTNIMG_BYTES);
+    memcpy(xb + 2u * SONIC_PLT_BAND_BYTES, g_sonic_xbox_rows, SONIC_PLT_BAND_BYTES);
+    g_sonic_pltf2_xbox = xb;
+}
+
+static const uint8_t *btnimg_inspect_and_get(vkimg_t *im, const uint8_t *tight, uint32_t w, uint32_t h, size_t bytes, const char *via) {
+    if (!im || !tight || im->orig_levels != 1 || im->layers != 1 || (im->nvn_format != 0x4d && im->nvn_format != 0x4e)) return NULL;
+    int xbox = (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
+
+    if (w == 768 && h == 640 && bytes == SHADOW_BTNIMG_BYTES) {
+        if (!im->is_shadow_btnimg) {
+            if (btnimg_fnv1a64(tight, 4096) != 0x80d7b543a30c4741ULL) return NULL;
+            if (btnimg_fnv1a64(tight, SHADOW_BTNIMG_BYTES) != 0x0f6651d8258f8a5bULL) return NULL;
+            pthread_mutex_lock(&g_btnimg_mu);
+            if (!g_shadow_btnimg_orig) {
+                g_shadow_btnimg_orig = malloc(SHADOW_BTNIMG_BYTES);
+                if (g_shadow_btnimg_orig) memcpy(g_shadow_btnimg_orig, tight, SHADOW_BTNIMG_BYTES);
+            }
+            pthread_mutex_unlock(&g_btnimg_mu);
+            im->is_shadow_btnimg = 1;
+            VKLOG("[input] matched Shadow button atlas via %s (%ux%u fmt %#x)", via, w, h, im->nvn_format);
+        }
+        im->btnimg_gen = atomic_load(&g_pad_btnimg_gen);
+        return xbox ? shadow_xbox_btnimg_bc7() : NULL;
+    }
+
+    if (w == 1344 && h == 576 && bytes == SONIC_BTNIMG_BYTES) {
+        uint64_t h4k = im->is_shadow_btnimg == 2 ? 0xbd01e817dfeb741fULL : btnimg_fnv1a64(tight, 4096);
+        if (h4k == 0x5d5a2bb80ec406c1ULL) {
+            pthread_mutex_lock(&g_btnimg_mu);
+            int need = !g_sonic_xbox_rows;
+            pthread_mutex_unlock(&g_btnimg_mu);
+            if (need && btnimg_fnv1a64(tight, SONIC_BTNIMG_BYTES) == 0x72ac530b8aee55f4ULL) {
+                uint8_t *rows = malloc(SONIC_PLT_BAND_BYTES);
+                if (rows) {
+                    memcpy(rows, tight + SONIC_PLT_BAND_BYTES, SONIC_PLT_BAND_BYTES);
+                    sonic_swap_face_cells(rows, 0, 1);
+                    sonic_swap_face_cells(rows, 2, 3);
+                    int notify = 0;
+                    pthread_mutex_lock(&g_btnimg_mu);
+                    if (!g_sonic_xbox_rows) {
+                        g_sonic_xbox_rows = rows;
+                        rows = NULL;
+                        if (g_sonic_pltf2_orig) {
+                            sonic_build_pltf2_xbox_locked();
+                            notify = (g_sonic_pltf2_xbox != NULL);
+                        }
+                    }
+                    pthread_mutex_unlock(&g_btnimg_mu);
+                    free(rows);
+                    VKLOG("[input] cached Sonic Xbox button rows via %s", via);
+                    if (notify) vk_tex_pad_layout_changed();
+                }
+            }
+            return NULL;
+        }
+        if (im->is_shadow_btnimg == 2 ||
+            (!im->is_shadow_btnimg && h4k == 0xbd01e817dfeb741fULL && btnimg_fnv1a64(tight, SONIC_BTNIMG_BYTES) == 0xdddc63fc61f63beaULL)) {
+            const uint8_t *ret_xb = NULL;
+            pthread_mutex_lock(&g_btnimg_mu);
+            if (!g_sonic_pltf2_orig) {
+                g_sonic_pltf2_orig = malloc(SONIC_BTNIMG_BYTES);
+                if (g_sonic_pltf2_orig) memcpy(g_sonic_pltf2_orig, tight, SONIC_BTNIMG_BYTES);
+            }
+            if (!g_sonic_pltf2_xbox && g_sonic_xbox_rows && g_sonic_pltf2_orig) sonic_build_pltf2_xbox_locked();
+            ret_xb = g_sonic_pltf2_xbox;
+            pthread_mutex_unlock(&g_btnimg_mu);
+            if (!im->is_shadow_btnimg) {
+                im->is_shadow_btnimg = 2;
+                VKLOG("[input] matched Sonic Switch button atlas via %s (%ux%u fmt %#x)", via, w, h, im->nvn_format);
+            }
+            im->btnimg_gen = atomic_load(&g_pad_btnimg_gen);
+            return xbox ? ret_xb : NULL;
+        }
+    }
+    return NULL;
+}
+
+const uint8_t *vk_btnimg_copy_b2t(vkimg_t *im, const uint8_t *src, size_t row_stride, uint32_t w, uint32_t h,
+                                  uint32_t mip, int32_t ox, int32_t oy, size_t *out_pitch, size_t *out_bytes) {
+    if (!im || !src || mip != 0 || ox != 0 || oy != 0 || im->orig_levels != 1 || im->layers != 1 ||
+        (im->nvn_format != 0x4d && im->nvn_format != 0x4e)) return NULL;
+    size_t pitch = 0, bytes = 0; uint32_t rows = 0;
+    if (w == 768 && h == 640) { pitch = 3072u; rows = 160u; bytes = SHADOW_BTNIMG_BYTES; }
+    else if (w == 1344 && h == 576) { pitch = SONIC_PLT_PITCH; rows = 144u; bytes = SONIC_BTNIMG_BYTES; }
+    else return NULL;
+    if (row_stride && row_stride < pitch) return NULL;
+    const uint8_t *ov = NULL;
+    if (!row_stride || row_stride == pitch) {
+        ov = btnimg_inspect_and_get(im, src, w, h, bytes, "copy_b2t");
+    } else {
+        uint8_t *tight = malloc(bytes);
+        if (!tight) return NULL;
+        for (uint32_t y = 0; y < rows; y++) memcpy(tight + (size_t)y * pitch, src + (size_t)y * row_stride, pitch);
+        ov = btnimg_inspect_and_get(im, tight, w, h, bytes, "copy_b2t");
+        free(tight);
+    }
+    if (ov) {
+        if (out_pitch) *out_pitch = pitch;
+        if (out_bytes) *out_bytes = bytes;
+    }
+    return ov;
+}
+
+static void maybe_swap_shadow_btnimg(vkimg_t *im, const tex_t *t, unsigned lv, unsigned ly, size_t slab, uint8_t *blocks) {
+    if (lv != 0 || ly != 0 || !is_shadow_btnimg_candidate(t, im)) return;
+    size_t want = (t->d.width == 768 && t->d.height == 640) ? SHADOW_BTNIMG_BYTES : SONIC_BTNIMG_BYTES;
+    if (slab != want) return;
+    const uint8_t *ov = btnimg_inspect_and_get(im, blocks, t->d.width, t->d.height, slab, "pkg_upload");
+    if (ov) memcpy(blocks, ov, slab);
+}
 
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);
 const void *nvn_dirty_span(const void *addr, size_t len);
@@ -93,6 +288,79 @@ static void bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32
                       dst, row * h * z, row, row * h)) die("[vk] invalid CPU BC decode layout");
 }
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) { bc_decode(f, src, pitch, w, h, z, dst); }
+static inline float bc_h2f(uint16_t h) {
+    uint32_t s = (uint32_t)(h >> 15) << 31, e = (h >> 10) & 31u, m = h & 1023u, f;
+    if (!e) {
+        if (!m) f = s;
+        else { e = 1; while (!(m & 1024u)) { m <<= 1; e--; } m &= 1023u; f = s | ((e + 112u) << 23) | (m << 13); }
+    } else if (e == 31u) {
+        f = s | 0x7f800000u | (m << 13);
+    } else {
+        f = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float r; memcpy(&r, &f, 4); return r;
+}
+static inline uint16_t bc_f2h(float v) {
+    uint32_t f; memcpy(&f, &v, 4);
+    uint32_t s = (f >> 16) & 0x8000u;
+    if ((f & 0x7f800000u) == 0x7f800000u) return (uint16_t)s;
+    uint32_t m = f & 0x007fffffu; int e = (int)((f >> 23) & 0xffu) - 127 + 15;
+    if (e <= 0) {
+        if (e < -10) return (uint16_t)s;
+        m = (m | 0x00800000u) >> (1 - e);
+        return (uint16_t)(s | ((m + 0x00001000u) >> 13));
+    }
+    if (e >= 31) return (uint16_t)(s | 0x7bffu);
+    return (uint16_t)(s | ((uint32_t)e << 10) | ((m + 0x00001000u) >> 13));
+}
+void vk_bc_downsample_2x(const vkfmt_t *f, const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst) {
+    uint32_t dw = sw > 1 ? sw >> 1 : 1, dh = sh > 1 ? sh >> 1 : 1;
+    uint32_t dbpp = f->dbpp;
+    for (uint32_t y = 0; y < dh; y++) {
+        uint32_t y0 = y * 2u < sh ? y * 2u : sh - 1u;
+        uint32_t y1 = y0 + 1u < sh ? y0 + 1u : y0;
+        const uint8_t *r0 = src + (size_t)y0 * sw * dbpp;
+        const uint8_t *r1 = src + (size_t)y1 * sw * dbpp;
+        uint8_t *out = dst + (size_t)y * dw * dbpp;
+        for (uint32_t x = 0; x < dw; x++) {
+            uint32_t x0 = x * 2u < sw ? x * 2u : sw - 1u;
+            uint32_t x1 = x0 + 1u < sw ? x0 + 1u : x0;
+            const uint8_t *p00 = r0 + (size_t)x0 * dbpp, *p10 = r0 + (size_t)x1 * dbpp;
+            const uint8_t *p01 = r1 + (size_t)x0 * dbpp, *p11 = r1 + (size_t)x1 * dbpp;
+            uint8_t *dp = out + (size_t)x * dbpp;
+            if (dbpp == 8) {
+                const uint16_t *h00 = (const uint16_t *)p00, *h10 = (const uint16_t *)p10;
+                const uint16_t *h01 = (const uint16_t *)p01, *h11 = (const uint16_t *)p11;
+                uint16_t *hd = (uint16_t *)dp;
+                for (int c = 0; c < 4; c++) {
+                    float avg = 0.25f * (bc_h2f(h00[c]) + bc_h2f(h10[c]) + bc_h2f(h01[c]) + bc_h2f(h11[c]));
+                    hd[c] = bc_f2h(isfinite(avg) ? avg : 0.0f);
+                }
+            } else {
+                for (uint32_t c = 0; c < dbpp; c++)
+                    dp[c] = (uint8_t)(((uint32_t)p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+            }
+        }
+    }
+}
+static int bc_cpu_half_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DM_VK_BC_CPU_HALF");
+        on = (e && *e) ? (atoi(e) != 0) : (vk_sys_ram_mb() <= 6656ull || vk_is_mali() || vk_is_adreno6xx());
+    }
+    return on;
+}
+static int bc_half_eligible(const tex_t *t, const vkfmt_t *f) {
+    if (V.has_bc || !f || !f->dec || !bc_cpu_half_on()) return 0;
+    const nvn_texdesc *d = &t->d;
+    if (d->samples > 1 || d->target == NVN_TEXTURE_TARGET_BUFFER || d->target == NVN_TEXTURE_TARGET_3D) return 0;
+    if (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_IMAGE)) return 0;
+    if (d->width < 4 || d->height < 4 || (d->width < 512 && d->height < 512)) return 0;
+    return f->vk == VK_FORMAT_R8G8B8A8_UNORM || f->vk == VK_FORMAT_R8G8B8A8_SRGB ||
+           f->vk == VK_FORMAT_R8_UNORM || f->vk == VK_FORMAT_R8G8_UNORM ||
+           f->vk == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
 static pthread_mutex_t g_fmt_mu = PTHREAD_MUTEX_INITIALIZER;
 const vkfmt_t *vk_fmt(int f) {
     if (f <= 0 || f >= 0x9D) return NULL;
@@ -243,7 +511,7 @@ static int ubwc_mode(void) {
         // Shadow's final composite reads its RGBA8 output as packed R32ui.
         // Keep integer views on 4-byte colour targets (bit 8) without dropping UBWC on 8-byte HDR targets.
         int sxsg = (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull;
-        v = e ? atoi(e) : sxsg ? 11 : 3;
+        v = e ? atoi(e) : (vk_is_mali() || vk_is_xclipse()) ? 0 : sxsg ? 11 : 3;
     }
     return v;
 }
@@ -252,7 +520,13 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     const nvn_texdesc *d = &t->d;
     im->w = d->width ? d->width : 1; im->h = d->target == 0 || d->target == 3 ? 1 : (d->height ? d->height : 1);
     im->d = d->target == 2 ? (d->depth ? d->depth : 1) : 1; im->layers = layers_of(d);
-    im->levels = d->levels ? d->levels : 1; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
+    im->levels = d->levels ? d->levels : 1; im->orig_levels = im->levels; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
+    if (bc_half_eligible(t, f)) {
+        im->bc_half = 1;
+        im->w = im->w > 1 ? im->w >> 1 : 1;
+        im->h = im->h > 1 ? im->h >> 1 : 1;
+        if (im->levels > 1) im->levels--;
+    }
     im->fmt = f->vk; im->vtype = vtype_of(d->target); im->aspect = aspect_of(f);
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, f->vk, &fp);
     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -363,22 +637,99 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1, bpb = f->bpb;
     if (!bpb) { free(copy); VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
-    for (unsigned lv = 0; lv < im->levels; lv++) {
+    if (im->bc_half && im->orig_levels > 1) {
+        for (unsigned lv = 0; lv < im->levels; lv++) {
+            unsigned slv = lv + 1u;
+            uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
+            uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
+            for (unsigned ly = 0; ly < im->layers; ly++) {
+                uint8_t *blocks = malloc(slab);
+                if (!blocks) { free(copy); return; }
+                if (nvn_deswizzle(&t->d, slv, ly, mem, blocks, pitch)) { free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+                VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so);
+                bc_decode(f, blocks, pitch, w, h, z, dst); free(blocks);
+                VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
+                vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            }
+        }
+    } else if (im->bc_half) {
+        uint32_t sw = t->d.width ? (uint32_t)t->d.width : 1, sh = t->d.height ? (uint32_t)t->d.height : 1;
+        uint32_t bx = (sw + bw - 1) / bw, by = (sh + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by;
+        size_t full_bytes = (size_t)sw * sh * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
+        for (unsigned ly = 0; ly < im->layers; ly++) {
+            uint8_t *blocks = malloc(slab), *full = malloc(full_bytes);
+            if (!blocks || !full) { free(blocks); free(full); free(copy); return; }
+            if (nvn_deswizzle(&t->d, 0, ly, mem, blocks, pitch)) { free(blocks); free(full); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+            maybe_swap_shadow_btnimg(im, t, 0, ly, slab, blocks);
+            bc_decode(f, blocks, pitch, sw, sh, 1, full); free(blocks);
+            VkBuffer sb; VkDeviceSize so; uint8_t *dst = vk_scratch(half_bytes, 16, &sb, &so);
+            vk_bc_downsample_2x(f, full, sw, sh, dst); free(full);
+            VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, ly, 1}, {0, 0, 0}, {im->w, im->h, 1}};
+            vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        }
+    } else for (unsigned lv = 0; lv < im->levels; lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
         for (unsigned ly = 0; ly < im->layers; ly++) {
-            VkBuffer sb; VkDeviceSize so; uint8_t *blocks = f->dec ? malloc(slab) : NULL, *dst = blocks ? blocks : vk_scratch(slab, 16, &sb, &so);
-            if (f->dec && !blocks) { free(copy); return; }
+            int need_btnimg = (lv == 0 && ly == 0 && is_shadow_btnimg_candidate(t, im) && (slab == SHADOW_BTNIMG_BYTES || slab == SONIC_BTNIMG_BYTES));
+            VkBuffer sb; VkDeviceSize so; uint8_t *blocks = (f->dec || need_btnimg) ? malloc(slab) : NULL, *dst = blocks ? blocks : vk_scratch(slab, 16, &sb, &so);
+            if ((f->dec || need_btnimg) && !blocks) { free(copy); return; }
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
                 for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, mem + (size_t)y * stride, pitch);
             } else if (nvn_deswizzle(&t->d, lv, ly, mem, dst, pitch)) { free(blocks); free(copy); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
-            if (blocks) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); free(blocks); }   // (BC the device lacks)
+            if (need_btnimg) maybe_swap_shadow_btnimg(im, t, lv, ly, slab, blocks);
+            if (blocks) {
+                if (f->dec) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); }
+                else { dst = vk_scratch(slab, 16, &sb, &so); memcpy(dst, blocks, slab); }
+                free(blocks);
+            }   // (BC the device lacks or live button atlas swap)
             VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
         }
     }
     free(copy);
+}
+
+static void btnimg_refresh_upload(vkimg_t *im, const vkfmt_t *f) {
+    if (!im || !f || !im->is_shadow_btnimg) return;
+    int xbox = (dm_overlay_xbox_layout && dm_overlay_xbox_layout()) ? 1 : 0;
+    uint32_t sw = 0, sh = 0; size_t pitch = 0, bytes = 0;
+    const uint8_t *src = NULL;
+    if (im->is_shadow_btnimg == 1) {
+        sw = 768; sh = 640; pitch = 3072u; bytes = SHADOW_BTNIMG_BYTES;
+        if (xbox) src = shadow_xbox_btnimg_bc7();
+        else { pthread_mutex_lock(&g_btnimg_mu); src = g_shadow_btnimg_orig; pthread_mutex_unlock(&g_btnimg_mu); }
+    } else if (im->is_shadow_btnimg == 2) {
+        sw = 1344; sh = 576; pitch = SONIC_PLT_PITCH; bytes = SONIC_BTNIMG_BYTES;
+        pthread_mutex_lock(&g_btnimg_mu);
+        src = xbox ? g_sonic_pltf2_xbox : g_sonic_pltf2_orig;
+        pthread_mutex_unlock(&g_btnimg_mu);
+    }
+    if (!src) return;
+    VkCommandBuffer cb = vk_upload_cmd();
+    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
+    VkBuffer sb; VkDeviceSize so;
+    uint32_t cw = sw, ch = sh;
+    if (f->dec && im->bc_half) {
+        size_t full_bytes = (size_t)sw * sh * f->dbpp, half_bytes = (size_t)im->w * im->h * f->dbpp;
+        uint8_t *full = malloc(full_bytes);
+        if (!full) return;
+        bc_decode(f, src, pitch, sw, sh, 1, full);
+        uint8_t *dst = vk_scratch(half_bytes, 16, &sb, &so);
+        vk_bc_downsample_2x(f, full, sw, sh, dst);
+        free(full);
+        cw = im->w; ch = im->h;
+    } else if (f->dec) {
+        uint8_t *dst = vk_scratch((size_t)sw * sh * f->dbpp, 16, &sb, &so);
+        bc_decode(f, src, pitch, sw, sh, 1, dst);
+    } else {
+        uint8_t *dst = vk_scratch(bytes, 16, &sb, &so);
+        memcpy(dst, src, bytes);
+    }
+    VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {cw, ch, 1}};
+    vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    im->btnimg_gen = atomic_load(&g_pad_btnimg_gen);
 }
 static int packaged_tex(const tex_t *t);
 static int cpu_content_tex(const tex_t *t, const vkfmt_t *f);
@@ -460,6 +811,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     else if (t->mem && (packaged_tex(t) || (first && (nvn_ft_written(t) || cpu_content_tex(t, f))))) {
         im->pkg_used = g_tex_frame;
         if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
+        else if (im->is_shadow_btnimg && im->btnimg_gen != atomic_load(&g_pad_btnimg_gen)) { pkg_upload(im, t, f); }
         else {
             uint64_t now = nvn_dirty_now();
             if (im->pkg_sparse) { if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->pkg_vgen, im->pkg_stamp)) pkg_upload(im, t, f); }   // mapped or written since
@@ -475,6 +827,8 @@ static vkimg_t *vk_tex_(const tex_t *t) {
             im->pkg_seen = now;
         }
     } else if (first) vk_tex_prepare(vk_upload_cmd(), im);
+    if (im->is_shadow_btnimg && !im->packaged && im->btnimg_gen != atomic_load(&g_pad_btnimg_gen))
+        btnimg_refresh_upload(im, f);
     return im;
 }
 // Packaged textures give up their write protection (nvn_dirty_release; drawn again, they are uploaded and protected again) when not drawn for PKG_IDLE presents, and the
@@ -489,7 +843,13 @@ static int pkg_age_cmp(const void *a, const void *b) { uint64_t x = ((const pkg_
 typedef struct { uint64_t used; akey k; } evict_ent;
 static int evict_ent_cmp(const void *a, const void *b) { uint64_t x = ((const evict_ent *)a)->used, y = ((const evict_ent *)b)->used; return x < y ? -1 : x > y; }
 void vk_tex_sweep(void) {
-    if (++g_tex_frame % 300) return;
+    uint64_t ram_mb = vk_sys_ram_mb();
+    uint64_t sweep_mod = ram_mb <= 4608ull ? 60ull : ram_mb <= 6656ull ? 120ull : 300ull;
+    int tight_gpu = (vk_is_mali() || vk_is_adreno6xx() || vk_is_xclipse()) && ram_mb > 4608ull && ram_mb <= 6656ull;
+    int ram8g = ram_mb > 6656ull && ram_mb <= 9216ull;
+    if (tight_gpu) sweep_mod = 90ull;
+    else if (ram8g) sweep_mod = 120ull;
+    if (++g_tex_frame % sweep_mod) return;
     uint64_t idle = 0, lru = 0, before = nvn_dirty_released();
     pthread_mutex_lock(&g_img_mu);
     pkg_age *v = NULL; size_t nv = 0, cap = 0;
@@ -515,10 +875,9 @@ void vk_tex_sweep(void) {
         }
     }
     uint64_t cold_ev = 0, cold_bytes = 0;
-    uint64_t ram_mb = vk_sys_ram_mb();
-    uint64_t trig_bytes = ram_mb <= 4608ull ? (256ull << 20) : ram_mb <= 6656ull ? (384ull << 20) : (512ull << 20);
-    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (192ull << 20) : ram_mb <= 6656ull ? (288ull << 20) : (448ull << 20);
-    uint64_t cold_idle  = ram_mb <= 4608ull ? 900ull : ram_mb <= 6656ull ? 1200ull : (uint64_t)PKG_IDLE;
+    uint64_t trig_bytes = ram_mb <= 4608ull ? (192ull << 20) : tight_gpu ? (256ull << 20) : ram_mb <= 6656ull ? (320ull << 20) : ram8g ? (384ull << 20) : (512ull << 20);
+    uint64_t tgt_bytes  = ram_mb <= 4608ull ? (128ull << 20) : tight_gpu ? (192ull << 20) : ram_mb <= 6656ull ? (224ull << 20) : ram8g ? (288ull << 20) : (448ull << 20);
+    uint64_t cold_idle  = ram_mb <= 4608ull ? 180ull : tight_gpu ? 240ull : ram_mb <= 6656ull ? 300ull : ram8g ? 360ull : 600ull;
     if (g_img_bytes > trig_bytes) {
         evict_ent *ev = NULL; size_t nev = 0, ecap = 0;
         for (uint32_t i = 0; i < g_by_key.cap; i++) {
@@ -750,7 +1109,9 @@ VkImageView vk_tex_view_as(const tex_t *t, const view_t *vw, int dim, int arraye
     vk_watch(im, as_attachment ? "attachment" : "sampled or image");
     if (!as_attachment) { void vk_texdump_note(vkimg_t *im); vk_texdump_note(im); }
     const vkfmt_t *f = vk_fmt(vw && vw->set_format ? vw->format : t->d.format); if (!f) f = vk_fmt(t->d.format);
-    uint32_t lv0 = vw && vw->set_levels ? vw->base_level : 0, nlv = vw && vw->set_levels ? vw->nlevels : im->levels - lv0;
+    uint32_t lv0 = vw && vw->set_levels ? vw->base_level : 0;
+    if (im->bc_half && im->orig_levels > 1 && vw && vw->set_levels && lv0 > 0) lv0--;
+    uint32_t nlv = vw && vw->set_levels ? vw->nlevels : (lv0 < im->levels ? im->levels - lv0 : 1);
     if (lv0 >= im->levels) lv0 = im->levels - 1; if (!nlv || lv0 + nlv > im->levels) nlv = im->levels - lv0;
     // a 3D image drawn into: the view's layers are depth slices of its level (the image is 2D-array compatible). Xenoblade Chronicles 3 renders its 16x16x16 colour grading
     // LUT one slice per pass through 2D views at layers 0-15; clamped to the image's one layer, every slice went to slice 0, and the graded title sky came out flat blue

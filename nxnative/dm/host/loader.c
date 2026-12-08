@@ -952,6 +952,14 @@ static void sxsg_shadow_size_instructions(int width, int height, uint32_t out[4]
     out[3] = 0xaa0803eau; // mov x10,x8: bypass the game's stale 720p override
 }
 
+static uint64_t loader_sys_ram_mb(void) {
+#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGE_SIZE)
+    long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psz > 0) return ((uint64_t)pages * (uint64_t)psz) >> 20;
+#endif
+    return 8192ull;
+}
+
 void dm_game_render_patch(int width, int height) {
     int valid = 0;
     for (unsigned r = 0; r < sizeof sxsg_render_heights / sizeof sxsg_render_heights[0]; r++)
@@ -1005,13 +1013,15 @@ void dm_game_render_patch(int width, int height) {
                 }
         }
         // Expand Rsdx-Default Allocator nvn (main+0x6071f4) from 600 MiB to 1024 MiB
-        // so 1080p render targets and textures do not exhaust the GPU pool and return NULL
-        // into GetGfxMemoryInfo. All downstream NVN pool size queries read this dynamically.
-        words[n++] = (game_code_word){main, 0x6071f4, 0x52a80008u, {0x52a4b008u, 0x52a80008u}}; // mov w8,#1024 MiB
+        // only for >720p renders on >6.5 GiB RAM devices; keep stock 600 MiB at <=720p to prevent 8 GB OOM kills.
+        int expand_pool = (height > 720) && (loader_sys_ram_mb() > 6656ull);
+        words[n++] = (game_code_word){main, 0x6071f4, expand_pool ? 0x52a80008u : 0x52a4b008u, {0x52a4b008u, 0x52a80008u}};
+        if (!game_code_apply_words(words, n, height)) return;
+        LOG("[render] applied verified Shadow internal scene and view dimensions %dx%d (nvn GPU pool %d MiB)", width, height, expand_pool ? 1024 : 600);
+        return;
     }
     if (!game_code_apply_words(words, n, height)) return;
     if (sonic) LOG("[render] applied verified Sonic internal resolution %dx%d", width, height);
-    else LOG("[render] applied verified Shadow internal scene and view dimensions %dx%d (nvn GPU pool 1024 MiB)", width, height);
 }
 
 void dm_game_quality_patch(int preset) {
@@ -1170,6 +1180,8 @@ void load_modules(const char *dir, const char **names, int n) {
                  : !strcmp(q, "high") ? 2 : atoi(q);
           dm_game_quality_patch(qp < 0 ? 0 : qp > 2 ? 2 : qp);
       } }
+    { const char *pl = getenv("DM_PAD_LABEL"); if (!pl) pl = getenv("DM_PAD_XBOX");
+      if (pl && atoi(pl) != 0) dm_game_pad_layout_patch(1); }
     preload_nros(dir);   // mapped now, relocated when the game loads them (hle_ro.c)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable
     if (getenv("DM_SYMCHECK")) LOG("DM_SYMCHECK: %lu symbol lookups at load time, hash and linear disagree %lu", g_symchk_n, g_symchk_bad);
@@ -1185,5 +1197,111 @@ void run_module_inits(void) {
         if (!m->init || m->nro) continue;   // an NRO's init runs when the game loads it (hle_ro.c)
         LOG("%s: DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 8);
         ((void (*)(void))(m->base + m->init))();
+    }
+}
+
+extern __attribute__((weak)) void vk_tex_pad_layout_changed(void);
+
+typedef struct { module_t *m; uint32_t off, want, stock, alt; } game_rodata_word;
+
+static int game_rodata_apply_words(const game_rodata_word *w, unsigned n, int tag) {
+    uint8_t *pages[64]; unsigned np = 0;
+    if (!n) return 0;
+    for (unsigned i = 0; i < n; i++) {
+        if (!w[i].m || (uint64_t)w[i].off + 4 > w[i].m->size) {
+            LOG("[patch] refused rodata request %d: %s+%#x out of range", tag, w[i].m ? w[i].m->name : "?", w[i].off);
+            return 0;
+        }
+        uint32_t cur; memcpy(&cur, w[i].m->base + w[i].off, sizeof cur);
+        int match = (cur == w[i].want || cur == w[i].stock || cur == w[i].alt);
+        if (!match) {
+            LOG("[patch] refused rodata request %d: %s+%#x has unexpected value %#x", tag, w[i].m->name, w[i].off, cur);
+            return 0;
+        }
+        uint8_t *page = (uint8_t *)((uintptr_t)(w[i].m->base + w[i].off) & ~(uintptr_t)0x3fff);
+        unsigned j; for (j = 0; j < np && pages[j] != page; j++);
+        if (j == np) {
+            if (np == sizeof pages / sizeof pages[0]) return 0;
+            pages[np++] = page;
+        }
+    }
+    unsigned made = 0;
+    for (; made < np; made++) if (mprotect(pages[made], 0x4000, PROT_READ | PROT_WRITE)) break;
+    if (made != np) {
+        while (made) mprotect(pages[--made], 0x4000, PROT_READ);
+        LOG("[patch] could not open guest rodata pages for request %d", tag);
+        return 0;
+    }
+    for (unsigned i = 0; i < n; i++) __atomic_store_n((uint32_t *)(void *)(w[i].m->base + w[i].off), w[i].want, __ATOMIC_RELEASE);
+    int ok = 1;
+    for (unsigned i = 0; i < np; i++) if (mprotect(pages[i], 0x4000, PROT_READ)) ok = 0;
+    if (!ok) LOG("[RED] [patch] guest rodata page could not be restored RO");
+    return ok;
+}
+
+void dm_game_pad_layout_patch(int xbox) {
+    if (vk_tex_pad_layout_changed) vk_tex_pad_layout_changed();
+    module_t *main = NULL;
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { main = &g_mod[i]; break; }
+    if (!main) return;
+    if (!strcmp(main->build_id, "29245e5bfa9bc355b168da16e9346b2a")) {
+        game_code_word w = {main, 0x60d710u, xbox ? 0x12197908u : 0x321a0108u, {0x321a0108u, 0x12197908u}};
+        if (!game_code_apply_words(&w, 1, xbox ? 1 : 0)) return;
+        if (main->size > 0x2a224f8u) {
+            uint8_t **slot = *(uint8_t ***)(main->base + 0x2a224f0u);
+            if (slot && *slot) {
+                if (xbox) (*slot)[24] &= (uint8_t)~0x40u;
+                else (*slot)[24] |= 0x40u;
+            }
+        }
+        LOG("[input] applied Shadow UI confirm/cancel layout: %s", xbox ? "Xbox (Bottom=Confirm, Right=Cancel)" : "Nintendo (Right=Confirm, Bottom=Cancel)");
+    } else if (!strcmp(main->build_id, "cf18321e388fe490cdf35e548c70716f")) {
+        static const struct { uint32_t off, orig; } sonic_icon_sites[] = {
+            {0x0eb636cu, 0x39407d08u}, {0x0eda778u, 0x39407d08u}, {0x0f07cd0u, 0x39407d08u}, {0x0f141ccu, 0x39407d08u},
+            {0x0f33ba8u, 0x39407d08u}, {0x0f72778u, 0x39407d08u}, {0x0f72890u, 0x39407d08u}, {0x0f729a4u, 0x39407d08u},
+            {0x0f72ac0u, 0x39407d08u}, {0x0f72bd4u, 0x39407d08u}, {0x0f72cf0u, 0x39407d08u}, {0x0f779e8u, 0x39407d08u},
+            {0x0fea8ecu, 0x39407d08u}, {0x100d35cu, 0x39407d08u}, {0x100dbe4u, 0x39407d08u}, {0x10259a0u, 0x39407d08u},
+            {0x1029ff0u, 0x39407d08u}, {0x19aabfcu, 0x39407d08u}, {0x19aad18u, 0x39407d08u}, {0x19aafecu, 0x39407d08u},
+            {0x19ab54cu, 0x39407d08u}, {0x19ab700u, 0x39407d08u}, {0x19ab8a4u, 0x39407d08u}, {0x19aba10u, 0x39407d08u},
+            {0x19abbd4u, 0x39407d08u}, {0x19abd04u, 0x39407d08u}, {0x19abe98u, 0x39407d08u}, {0x19b255cu, 0x39407d08u},
+            {0x1db5b08u, 0x39407d28u}, {0x1db5c38u, 0x39407d28u}, {0x1db63b8u, 0x39407d28u}, {0x1db66b8u, 0x39407d28u},
+            {0x1eb3134u, 0x39407d08u}, {0x1eb3190u, 0x39407d08u}, {0x1eb38f4u, 0x39407d08u}, {0x1ebe4c4u, 0x39407d08u},
+            {0x1ebf690u, 0x39407d08u}, {0x1ebf6ecu, 0x39407d08u}, {0x1ec283cu, 0x39407d08u}, {0x2195040u, 0x39407d08u},
+        };
+        const unsigned n_icons = sizeof sonic_icon_sites / sizeof sonic_icon_sites[0];
+        game_code_word cwords[sizeof sonic_icon_sites / sizeof sonic_icon_sites[0] + 2];
+        memset(cwords, 0, sizeof cwords);
+        for (unsigned i = 0; i < n_icons; i++) {
+            cwords[i].m = main;
+            cwords[i].off = sonic_icon_sites[i].off;
+            cwords[i].want = xbox ? 0x52800028u : sonic_icon_sites[i].orig; // mov w8, #1 (Xbox) vs ldrb w8, [x*, #31]
+            cwords[i].was[0] = sonic_icon_sites[i].orig;
+            cwords[i].was[1] = 0x52800028u;
+        }
+        // Boot init (InputConfig[31] = 1 Xbox vs 5 Switch) and Options reset-to-default (byte 31).
+        cwords[n_icons] = (game_code_word){main, 0x01db4c84u, xbox ? 0x72a6402bu : 0x72a640abu, {0x72a640abu, 0x72a6402bu}};
+        cwords[n_icons + 1] = (game_code_word){main, 0x01eb0ee0u, xbox ? 0x52802008u : 0x5280a008u, {0x5280a008u, 0x52802008u}};
+        static const struct { uint32_t off, stock, xb; } sonic_ro_entries[] = {
+            // bitmask_table (0x257ffd4..0x257ffe0): A=1, B=2, X=8, Y=16 <-> Xbox Bottom=2, Right=1, Left=16, Top=8
+            {0x257ffd4u, 1u, 2u}, {0x257ffd8u, 2u, 1u}, {0x257ffdcu, 8u, 16u}, {0x257ffe0u, 16u, 8u},
+            // table0 (Standard): Jump(0), Homing(1), Stomp/Slide(2), Light Dash(3)
+            {0x257fb2cu, 1u, 0u}, {0x257fb3cu, 3u, 2u}, {0x257fb4cu, 0u, 1u}, {0x257fb5cu, 2u, 3u},
+            // table1 (Classic): Jump(0), Homing(1), Stomp/Slide(2), Light Dash(3), Classic Boost(4)
+            {0x257fda4u, 1u, 0u}, {0x257fdb4u, 1u, 0u}, {0x257fdc4u, 0u, 1u}, {0x257fdd4u, 2u, 3u}, {0x257fde4u, 3u, 2u},
+        };
+        game_rodata_word rwords[sizeof sonic_ro_entries / sizeof sonic_ro_entries[0]];
+        memset(rwords, 0, sizeof rwords);
+        for (unsigned i = 0; i < sizeof sonic_ro_entries / sizeof sonic_ro_entries[0]; i++) {
+            rwords[i].m = main;
+            rwords[i].off = sonic_ro_entries[i].off;
+            rwords[i].want = xbox ? sonic_ro_entries[i].xb : sonic_ro_entries[i].stock;
+            rwords[i].stock = sonic_ro_entries[i].stock;
+            rwords[i].alt = sonic_ro_entries[i].xb;
+        }
+        int cok = game_code_apply_words(cwords, sizeof cwords / sizeof cwords[0], xbox ? 1 : 0);
+        int rok = game_rodata_apply_words(rwords, sizeof rwords / sizeof rwords[0], xbox ? 1 : 0);
+        if (cok && rok) {
+            LOG("[input] applied Sonic UI prompts & controls layout: %s", xbox ? "Xbox (Bottom=Confirm/Jump, Right=Cancel/Stomp)" : "Nintendo (Right=Confirm, Bottom=Jump)");
+        }
     }
 }

@@ -840,9 +840,14 @@ class Port:
         # runtime selects these by program and style; keep them beside the base pack.
         files += [pack / name for name in (
             'sonic_standard_theme.tsv', 'sonic_standard_phone.png', 'sonic_standard_tablet.png',
+            'sonic_standard_xbox_phone.png', 'sonic_standard_xbox_tablet.png',
             'sonic_classic_theme.tsv', 'sonic_classic_phone.png', 'sonic_classic_tablet.png',
+            'sonic_classic_xbox_phone.png', 'sonic_classic_xbox_tablet.png',
             'shadow_standard_theme.tsv', 'shadow_standard_phone.png', 'shadow_standard_tablet.png',
-            'shadow_classic_theme.tsv', 'shadow_classic_phone.png', 'shadow_classic_tablet.png') if (pack / name).is_file()]
+            'shadow_standard_xbox_phone.png', 'shadow_standard_xbox_tablet.png',
+            'shadow_classic_theme.tsv', 'shadow_classic_phone.png', 'shadow_classic_tablet.png',
+            'shadow_classic_xbox_phone.png', 'shadow_classic_xbox_tablet.png',
+            'shadow_xbox_btnimg.bc7.z') if (pack / name).is_file()]
         missing = [f.name for f in files if not f.is_file()]
         if missing: say(f'[RED] the gamepad theme {pack.name} has no {", ".join(missing)}: the app draws its gamepad without a theme'); return []
         self.result['theme'] = pack.name; say(f'gamepad theme: {pack.name}')

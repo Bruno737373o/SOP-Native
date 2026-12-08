@@ -1,7 +1,7 @@
 // DM_HLECOUNT=<output file, may contain %d = process id> (Mac diagnostic, for HLE coverage audit): count how many times each HLE is called by the guest and write a TSV "category name count" on exit (including 0 counts).
 // Method: at load time, resolve guest references to host implementations (forced takeover / HLE table / libc passthrough / unimplemented stubs) to a counting stub:
-//   ldr x16, =&count; movz x17, #1; stadd x17, [x16]; ldr x16, =implementation; br x16
-// Touches only x16 / x17, which may be clobbered between calls; arguments and return values pass through unchanged. Stubs are written in a writable page and sealed read-only executable when loading ends (hlecount_seal).
+//   ldr x16, =&count; 1: ldxr x17, [x16]; add x17, x17, #1; stxr w9, x17, [x16]; cbnz w9, 1b; ldr x16, =implementation; br x16
+// Touches only x9, x16, x17, which may be clobbered between calls; arguments and return values pass through unchanged. Stubs are written in a writable page and sealed read-only executable when loading ends (hlecount_seal).
 // svc is counted separately by number (the hle_svc.c dispatch entry calls hlecount_svc). Unavailable on iOS (code written at runtime cannot execute).
 #include "dm.h"
 #include <stdatomic.h>
@@ -29,14 +29,16 @@ void *hlecount_wrap(const char *kind, const char *name, void *fn) {
     if (g_nhc == HC_MAX) die("DM_HLECOUNT more than %d entries", HC_MAX);
     if (!g_hcode) { g_hcode = mmap(NULL, HC_MAX * 48, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); if (g_hcode == MAP_FAILED) die("DM_HLECOUNT mmap"); atexit(hc_write); }
     unsigned i = g_nhc++; g_hc[i].kind = kind; g_hc[i].name = name; g_hc[i].fn = fn;
-    uint32_t *w = g_hcode + 12 * i;                                  // 48 bytes: 5 instructions + 1 empty + two 8-byte literals (offsets 0x18 / 0x20)
-    w[0] = 0x58000000 | ((0x18 / 4) << 5) | 16;                      // ldr x16, [pc+0x18]   → &count
-    w[1] = 0xD2800031;                                                // movz x17, #1
-    w[2] = 0xF8200000 | (17u << 16) | (16u << 5) | 31;               // stadd x17, [x16] (ldadd with destination xzr)
-    w[3] = 0x58000000 | (((0x20 - 0xc) / 4) << 5) | 16;              // ldr x16, [pc+0x14]   → implementation
-    w[4] = 0xD61F0200;                                                // br x16
-    w[5] = 0xD503201F;                                                // nop
-    uint64_t a = (uint64_t)&g_hc[i].n, b = (uint64_t)fn; memcpy(w + 6, &a, 8); memcpy(w + 8, &b, 8);
+    uint32_t *w = g_hcode + 12 * i;                                  // 48 bytes: 7 instructions + 1 nop + two 8-byte literals (offsets 0x20 / 0x28)
+    w[0] = 0x58000000 | ((0x20 / 4) << 5) | 16;                      // ldr x16, [pc+0x20]   -> &count
+    w[1] = 0xC85F7C00 | (16u << 5) | 17u;                            // ldxr x17, [x16]
+    w[2] = 0x91000400 | (17u << 5) | 17u;                            // add x17, x17, #1
+    w[3] = 0xC8007C00 | (9u << 16) | (16u << 5) | 17u;               // stxr w9, x17, [x16]
+    w[4] = 0x35000000 | (((-3u) & 0x7FFFFu) << 5) | 9u;              // cbnz w9, -12 (back to w[1])
+    w[5] = 0x58000000 | (((0x28 - 0x14) / 4) << 5) | 16;             // ldr x16, [pc+0x14]   -> implementation
+    w[6] = 0xD61F0200;                                               // br x16
+    w[7] = 0xD503201F;                                               // nop
+    uint64_t a = (uint64_t)&g_hc[i].n, b = (uint64_t)fn; memcpy(w + 8, &a, 8); memcpy(w + 10, &b, 8);
     return w;
 }
 void hlecount_seal(void) {

@@ -28,6 +28,17 @@ int vk_is_mali(void) {
     return g_vk_gpu.vendor == VENDOR_ARM || g_vk_gpu.driver == VK_DRIVER_ID_ARM_PROPRIETARY || g_vk_gpu.driver == VK_DRIVER_ID_MESA_PANVK;
 }
 
+int vk_is_adreno6xx(void) {
+    if (g_vk_gpu.vendor != VENDOR_QUALCOMM) return 0;
+    if (((g_vk_gpu.device >> 24) & 0xffu) == 6u) return 1;
+    return strstr(g_vk_gpu.dev_name, "Adreno (TM) 6") != NULL || strstr(g_vk_gpu.dev_name, "Adreno 6") != NULL;
+}
+
+int vk_is_xclipse(void) {
+    return g_vk_gpu.vendor == VENDOR_SAMSUNG || g_vk_gpu.driver == VK_DRIVER_ID_SAMSUNG_PROPRIETARY ||
+           strstr(g_vk_gpu.dev_name, "Xclipse") != NULL;
+}
+
 const char *vk_driver_kind(void) {
     switch (g_vk_gpu.driver) {
     case VK_DRIVER_ID_QUALCOMM_PROPRIETARY: return "qualcomm";
@@ -39,6 +50,7 @@ const char *vk_driver_kind(void) {
     default:
         if (g_vk_gpu.vendor == VENDOR_QUALCOMM) return "adreno (driver not named)";
         if (g_vk_gpu.vendor == VENDOR_ARM) return "mali";
+        if (g_vk_gpu.vendor == VENDOR_SAMSUNG) return "xclipse";
         return "unknown";
     }
 }
@@ -46,6 +58,7 @@ const char *vk_driver_kind(void) {
 void vk_quirks_init(VkPhysicalDevice pd, const VkPhysicalDeviceProperties *p) {
     vk_gpu *g = &g_vk_gpu; memset(g, 0, sizeof *g);
     g->vendor = p->vendorID; g->device = p->deviceID; g->version = p->driverVersion; g->api = p->apiVersion;
+    snprintf(g->dev_name, sizeof g->dev_name, "%s", p->deviceName);
     if (VK_API_VERSION_MINOR(p->apiVersion) >= 2 || VK_API_VERSION_MAJOR(p->apiVersion) > 1) {   // VkPhysicalDeviceDriverProperties is core from Vulkan 1.2
         VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};

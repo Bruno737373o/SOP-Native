@@ -18,12 +18,63 @@ static void copy_b2t(const p_copy_b2t *c, int to_texture) {
     VkBufferImageCopy r = {o, rowlen, imgh, sub_of(im, &c->view, c->has_view, c->r.zoffset), {c->r.xoffset, c->r.yoffset, layered ? 0 : c->r.zoffset},
                            {(uint32_t)c->r.width, (uint32_t)(c->r.height ? c->r.height : 1), layered ? 1 : (uint32_t)depth}};
     if (layered) r.imageSubresource.layerCount = (uint32_t)depth;
+    size_t ov_pitch = 0, ov_bytes = 0;
+    const uint8_t *btn_ov = NULL;
+    if (to_texture && depth == 1 && r.imageSubresource.mipLevel == 0 && c->r.xoffset == 0 && c->r.yoffset == 0 &&
+        (im->nvn_format == 0x4d || im->nvn_format == 0x4e) &&
+        ((c->r.width == 768 && c->r.height == 640) || (c->r.width == 1344 && c->r.height == 576))) {
+        btn_ov = vk_btnimg_copy_b2t(im, (const uint8_t *)(uintptr_t)c->src,
+                                    S.row_stride > 0 ? (size_t)S.row_stride : 0,
+                                    (uint32_t)c->r.width, (uint32_t)c->r.height,
+                                    r.imageSubresource.mipLevel, c->r.xoffset, c->r.yoffset,
+                                    &ov_pitch, &ov_bytes);
+    }
     if (f->dec) {   // a BC format the device lacks (gfx_vk_tex.c bc_decode): the blocks decoded on the CPU from the buffer's memory as the replay reaches the copy
         if (!to_texture) { VKRED_ONCE(71, "copy of a BC texture decoded on the CPU into a buffer: skipped"); return; }
         uint32_t w = (uint32_t)c->r.width, h = (uint32_t)(c->r.height ? c->r.height : 1), nz = (uint32_t)depth;
-        size_t pitch = S.row_stride > 0 ? (size_t)S.row_stride : (size_t)((w + 3) / 4) * f->bpb, slice = S.image_stride > 0 ? (size_t)S.image_stride : pitch * ((h + 3) / 4), out = (size_t)w * h * f->dbpp;
-        VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(out * nz, 16, &sb, &so);
-        for (uint32_t z = 0; z < nz; z++) vk_bc_decode(f, (const uint8_t *)(uintptr_t)c->src + z * slice, pitch, w, h, 1, p + z * out);
+        const uint8_t *bc_src = btn_ov ? btn_ov : (const uint8_t *)(uintptr_t)c->src;
+        size_t pitch = btn_ov ? ov_pitch : (S.row_stride > 0 ? (size_t)S.row_stride : (size_t)((w + 3) / 4) * f->bpb);
+        size_t slice = btn_ov ? ov_bytes : (S.image_stride > 0 ? (size_t)S.image_stride : pitch * ((h + 3) / 4));
+        size_t out = (size_t)w * h * f->dbpp;
+        if (im->bc_half) {
+            if (r.imageSubresource.mipLevel == 0) {
+                uint32_t ox = (uint32_t)r.imageOffset.x >> 1, oy = (uint32_t)r.imageOffset.y >> 1;
+                uint32_t dw = w > 1 ? w >> 1 : 1, dh = h > 1 ? h >> 1 : 1;
+                if (ox >= im->w || oy >= im->h) return;
+                if (ox + dw > im->w) dw = im->w - ox;
+                if (oy + dh > im->h) dh = im->h - oy;
+                size_t dout = (size_t)dw * dh * f->dbpp;
+                uint8_t *tmp = malloc(out);
+                if (!tmp) return;
+                VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(dout * nz, 16, &sb, &so);
+                for (uint32_t z = 0; z < nz; z++) {
+                    vk_bc_decode(f, bc_src + z * slice, pitch, w, h, 1, tmp);
+                    vk_bc_downsample_2x(f, tmp, w, h, p + z * dout);
+                }
+                free(tmp);
+                b = sb; r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
+                r.imageOffset.x = (int32_t)ox; r.imageOffset.y = (int32_t)oy;
+                r.imageExtent.width = dw; r.imageExtent.height = dh;
+            } else {
+                if (im->orig_levels <= 1 || r.imageSubresource.mipLevel - 1 >= im->levels) return;
+                r.imageSubresource.mipLevel -= 1;
+                uint32_t mw = im->w >> r.imageSubresource.mipLevel; if (!mw) mw = 1;
+                uint32_t mh = im->h >> r.imageSubresource.mipLevel; if (!mh) mh = 1;
+                if (r.imageOffset.x < 0 || r.imageOffset.y < 0 || (uint32_t)r.imageOffset.x >= mw || (uint32_t)r.imageOffset.y >= mh) return;
+                if ((uint32_t)r.imageOffset.x + r.imageExtent.width > mw) r.imageExtent.width = mw - (uint32_t)r.imageOffset.x;
+                if ((uint32_t)r.imageOffset.y + r.imageExtent.height > mh) r.imageExtent.height = mh - (uint32_t)r.imageOffset.y;
+                VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(out * nz, 16, &sb, &so);
+                for (uint32_t z = 0; z < nz; z++) vk_bc_decode(f, bc_src + z * slice, pitch, w, h, 1, p + z * out);
+                b = sb; r.bufferOffset = so; r.bufferRowLength = (w != r.imageExtent.width) ? w : 0; r.bufferImageHeight = 0;
+            }
+        } else {
+            VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(out * nz, 16, &sb, &so);
+            for (uint32_t z = 0; z < nz; z++) vk_bc_decode(f, bc_src + z * slice, pitch, w, h, 1, p + z * out);
+            b = sb; r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
+        }
+    } else if (btn_ov) {
+        VkBuffer sb; VkDeviceSize so; uint8_t *p = vk_scratch(ov_bytes, 16, &sb, &so);
+        memcpy(p, btn_ov, ov_bytes);
         b = sb; r.bufferOffset = so; r.bufferRowLength = 0; r.bufferImageHeight = 0;
     }
     if (g_watch_off >= 0) { char w[96]; snprintf(w, sizeof w, "buffer copy %s (buffer %#llx, %dx%d)", to_texture ? "destination" : "source", (unsigned long long)c->src, c->r.width, c->r.height); vk_watch(im, w); }
@@ -128,11 +179,29 @@ static void copy_t2t(const p_copy_t2t *c) {
     vk_watch(s, "copy source"); vk_watch(d, "copy destination");
     VkCommandBuffer cb = vk_cmd(); vk_tex_prepare(cb, s); vk_tex_prepare(cb, d);
     VkImageSubresourceLayers ss = sub_of(s, &c->sv, c->has_sv, c->sr.zoffset), ds = sub_of(d, &c->dv, c->has_dv, c->dr.zoffset);
+    p_copy_t2t k = *c; c = &k; d->gpu_w = 1;
+    if (s->bc_half) {
+        if (ss.mipLevel == 0) {
+            k.sr.xoffset >>= 1; k.sr.yoffset >>= 1;
+            k.sr.width = k.sr.width > 1 ? k.sr.width >> 1 : 1;
+            k.sr.height = k.sr.height > 1 ? k.sr.height >> 1 : 1;
+        } else if (s->orig_levels > 1 && ss.mipLevel - 1 < s->levels) {
+            ss.mipLevel -= 1;
+        } else return;
+    }
+    if (d->bc_half) {
+        if (ds.mipLevel == 0) {
+            k.dr.xoffset >>= 1; k.dr.yoffset >>= 1;
+            k.dr.width = k.dr.width > 1 ? k.dr.width >> 1 : 1;
+            k.dr.height = k.dr.height > 1 ? k.dr.height >> 1 : 1;
+        } else if (d->orig_levels > 1 && ds.mipLevel - 1 < d->levels) {
+            ds.mipLevel -= 1;
+        } else return;
+    }
     // Vulkan refuses (vkEndCommandBuffer fails for the whole submission) a region outside either image or a blit the format cannot do: regions are clipped
     // to both images' levels, a copy with nothing left is skipped
     int32_t sw = (int32_t)(s->w >> ss.mipLevel ? s->w >> ss.mipLevel : 1), sh = (int32_t)(s->h >> ss.mipLevel ? s->h >> ss.mipLevel : 1);
     int32_t dw = (int32_t)(d->w >> ds.mipLevel ? d->w >> ds.mipLevel : 1), dh = (int32_t)(d->h >> ds.mipLevel ? d->h >> ds.mipLevel : 1);
-    p_copy_t2t k = *c; c = &k; d->gpu_w = 1;
     // NVNcopyFlags: LINEAR_FILTER 1, ENGINE_2D 2 (nothing to do here), MIRROR_X 4, MIRROR_Y 8, MIRROR_Z 0x10: a mirrored copy is a blit with the destination's offsets
     // swapped. Pokémon Sword 1.3.2 captures its picture for a door's fade with MIRROR_Y (its lower-left origin image turned over) and draws it back; copied
     // unmirrored, the fade showed the room upside down for 7 frames (Odin 2, 2026-11-13)

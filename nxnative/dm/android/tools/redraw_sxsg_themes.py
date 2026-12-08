@@ -113,7 +113,7 @@ def label_text(d,text,cx,cy,size,fill):
     f=font(max(8,int(size))); box=d.textbbox((0,0),text,font=f); tw=box[2]-box[0]; th=box[3]-box[1]
     d.text((cx-tw/2,cy-th/2-box[1]),text,font=f,fill=fill)
 
-def make_sprite(w, h, ctl, part, state, direction, character, pal, scheme='standard'):
+def make_sprite(w, h, ctl, part, state, direction, character, pal, scheme='standard', xbox=False):
     im=Image.new('RGBA',(w,h),(0,0,0,0)); d=ImageDraw.Draw(im)
     held=state=='held'; scale=min(w,h); cx=w/2; cy=h/2
     edge=pal['bright'] if held else pal['edge']; hot=pal['hot']; dark=pal['dark']; face=pal['face']
@@ -142,7 +142,8 @@ def make_sprite(w, h, ctl, part, state, direction, character, pal, scheme='stand
         # Action is conveyed by a pictogram; keep only the A/B/X/Y hardware glyph.
         badge=scale*.145; bx=cx+r*.67; by=cy-r*.67
         d.ellipse((bx-badge,by-badge,bx+badge,by+badge),fill=rgba(hot,245),outline=rgba(pal['bright'],240),width=max(1,int(scale*.012)))
-        label_text(d,ctl.upper(),bx,by,scale*.17,rgba((255,255,255),255))
+        badge_label = {'a': 'B', 'b': 'A', 'x': 'Y', 'y': 'X'}[ctl] if xbox else ctl.upper()
+        label_text(d,badge_label,bx,by,scale*.17,rgba((255,255,255),255))
     elif ctl.startswith('stick'):
         r=scale*.44
         if part=='knob' or state=='knob':
@@ -177,7 +178,7 @@ def make_sprite(w, h, ctl, part, state, direction, character, pal, scheme='stand
         inset=scale*.055; box=(inset,inset,w-inset,h-inset)
         shape_fill(d,character,box,rgba(dark,alpha),rgba(edge,240),max(2,int(h*.08)))
         action={'zl':'DRIFT' if character=='sonic' else 'CHAOS','zr':'BOOST','l':'STEP','r':'STEP'}[ctl]
-        shown= 'Y' if scheme=='classic' and ctl=='zr' else ctl.upper()
+        shown = ('X' if xbox else 'Y') if (scheme == 'classic' and ctl == 'zr') else ({'zl': 'LT', 'l': 'LB', 'r': 'RB', 'zr': 'RT'}[ctl] if xbox else ctl.upper())
         if ctl in ('zl','zr'):
             d.line((w*.33,h*.32,w*.33,h*.68),fill=rgba(hot,200),width=max(2,int(h*.025)))
         label_text(d,shown,w*.20,h*.51,h*.30,rgba(pal['bright'],250))
@@ -217,12 +218,14 @@ def main():
             prefix=f'{character}_{scheme}'
             for layout,(atlas_name,dw,dh) in layouts.items():
                 sample=Image.open(OUT/atlas_name).convert('RGBA')
-                atlas=Image.new('RGBA',sample.size,(0,0,0,0))
-                for lay,ctl,part,state,x,y,w,h in sprites:
-                    if lay!=layout: continue
-                    sprite=make_sprite(w,h,ctl,part,state,part,character,pal,scheme)
-                    atlas.alpha_composite(sprite,(x,y))
-                target=OUT/f'{prefix}_{layout}.png'; atlas.save(target,optimize=True)
+                for xbox in (False, True):
+                    atlas=Image.new('RGBA',sample.size,(0,0,0,0))
+                    for lay,ctl,part,state,x,y,w,h in sprites:
+                        if lay!=layout: continue
+                        sprite=make_sprite(w,h,ctl,part,state,part,character,pal,scheme,xbox=xbox)
+                        atlas.alpha_composite(sprite,(x,y))
+                    suffix = f'_xbox_{layout}.png' if xbox else f'_{layout}.png'
+                    target=OUT/f'{prefix}{suffix}'; atlas.save(target,optimize=True)
             tsv=OUT/f'{prefix}_theme.tsv'
             if not tsv.exists(): shutil.copy2(SRC,tsv)
     # Legacy generic names are used by setupActiveTheme's disk copy path.

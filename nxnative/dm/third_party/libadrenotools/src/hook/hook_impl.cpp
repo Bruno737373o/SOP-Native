@@ -1,16 +1,91 @@
 #include <initializer_list>
 #include <string>
+#include <vector>
 #include <cstdio>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <android/api-level.h>
 #include <android_linker_ns.h>
 #include <android/dlext.h>
 #include <android/log.h>
 #include "kgsl.h"
 #include "hook_impl_params.h"
 #include "hook_impl.h"
+
+static void *dlopen_memfd_in_ns(const char *fullPath, int flags, android_namespace_t *ns) {
+    if (!fullPath || !*fullPath || !ns)
+        return nullptr;
+
+    int srcFd{open(fullPath, O_RDONLY)};
+    if (srcFd < 0)
+        return nullptr;
+
+    struct stat st{};
+    if (fstat(srcFd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(srcFd);
+        return nullptr;
+    }
+
+    const char *slash = strrchr(fullPath, '/');
+    const char *baseName = (slash && slash[1]) ? slash + 1 : fullPath;
+    errno = 0;
+    int mfd{static_cast<int>(syscall(__NR_memfd_create, baseName, 0))};
+    if (mfd < 0) {
+        close(srcFd);
+        return nullptr;
+    }
+
+    uint8_t buf[65536];
+    bool copyOk = true;
+    for (;;) {
+        ssize_t n = read(srcFd, buf, sizeof(buf));
+        if (n == 0)
+            break;
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            copyOk = false;
+            break;
+        }
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(mfd, buf + off, static_cast<size_t>(n - off));
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                copyOk = false;
+                break;
+            }
+            off += w;
+        }
+        if (!copyOk)
+            break;
+    }
+    close(srcFd);
+
+    if (!copyOk || lseek(mfd, 0, SEEK_SET) != 0) {
+        close(mfd);
+        return nullptr;
+    }
+
+    char fdPath[64];
+    snprintf(fdPath, sizeof(fdPath), "/proc/self/fd/%d", mfd);
+    android_dlextinfo fdExt{
+        .flags = ANDROID_DLEXT_USE_NAMESPACE | ANDROID_DLEXT_USE_LIBRARY_FD,
+        .library_fd = mfd,
+        .library_namespace = ns,
+    };
+    void *handle{android_dlopen_ext(fdPath, flags, &fdExt)};
+    close(mfd);
+    return handle;
+}
 
 #define TAG "hook_impl"
 #define LOGI(fmt, ...) __android_log_print(ANDROID_LOG_INFO, TAG, fmt, ##__VA_ARGS__)
@@ -131,6 +206,43 @@ __attribute__((visibility("default"))) void *hook_android_dlopen_ext(const char 
     if (hook_params->featureFlags & ADRENOTOOLS_DRIVER_CUSTOM) {
         LOGI("hook_android_dlopen_ext: loading custom driver: %s%s", hook_params->customDriverDir.c_str(), hook_params->customDriverName.c_str());
         void *handle{android_dlopen_ext(hook_params->customDriverName.c_str(), flags, &newExtinfo)};
+        if (!handle && android_get_device_api_level() >= 29) {
+            const char *directErr = dlerror();
+            LOGI("hook_android_dlopen_ext: direct dlopen failed (%s); trying memfd fallback in %s",
+                 directErr ? directErr : "(null)", hook_params->customDriverDir.c_str());
+
+            std::vector<std::string> companions;
+            if (DIR *d = opendir(hook_params->customDriverDir.c_str())) {
+                struct dirent *de;
+                while ((de = readdir(d)) != nullptr) {
+                    const char *nm = de->d_name;
+                    size_t nlen = strlen(nm);
+                    if (nlen > 3 && strcmp(nm + nlen - 3, ".so") == 0 && hook_params->customDriverName != nm)
+                        companions.emplace_back(nm);
+                }
+                closedir(d);
+            }
+            if (!companions.empty()) {
+                std::vector<bool> loaded(companions.size(), false);
+                for (int pass = 0; pass < 2; pass++) {
+                    for (size_t ci = 0; ci < companions.size(); ci++) {
+                        if (loaded[ci])
+                            continue;
+                        std::string compPath = hook_params->customDriverDir + companions[ci];
+                        if (dlopen_memfd_in_ns(compPath.c_str(), RTLD_NOW | RTLD_GLOBAL, driverNs))
+                            loaded[ci] = true;
+                    }
+                }
+            }
+
+            std::string fullPath = hook_params->customDriverDir + hook_params->customDriverName;
+            handle = dlopen_memfd_in_ns(fullPath.c_str(), flags, driverNs);
+            if (handle) {
+                LOGI("hook_android_dlopen_ext: loaded custom driver via memfd: %s", fullPath.c_str());
+                fprintf(stderr, "[dm] [adrenotools] loaded custom driver via memfd: %s\n", fullPath.c_str());
+                fflush(stderr);
+            }
+        }
         if (!handle) {
             const char *err = dlerror();
             LOGI("hook_android_dlopen_ext: hook failed: failed to load custom driver: %s!", err ? err : "(null)");

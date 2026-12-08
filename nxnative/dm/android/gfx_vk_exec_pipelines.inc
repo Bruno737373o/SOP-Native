@@ -274,12 +274,17 @@ static void prewarm_start(void) {
     if (f) fclose(f);
     // rewrite the file with the records read (dropping a torn last record), then append to it
     g_prec = fopen(path, "wb"); if (g_prec) { fwrite(hdr, sizeof hdr, 1, g_prec); if (g_pw_n) fwrite(g_pw, sizeof(pkey), g_pw_n, g_prec); fflush(g_prec); }
-    if (!g_pw_n || getenv("DM_VK_NOPREWARM")) { VKLOG("prewarm: %zu pipelines recorded%s", g_pw_n, g_pw_n ? ", off (DM_VK_NOPREWARM)" : ""); return; }
+    const char *pte = getenv("DM_VK_PREWARM_THREADS");
+    int pte_n = (pte && atoi(pte) > 0) ? atoi(pte) : 0;
+    if (!g_pw_n || getenv("DM_VK_NOPREWARM") || (vk_sys_ram_mb() <= 4608ull && !pte_n)) {
+        VKLOG("prewarm: %zu pipelines recorded%s", g_pw_n,
+              !g_pw_n ? "" : getenv("DM_VK_NOPREWARM") ? ", off (DM_VK_NOPREWARM)" : ", off (<=4GB RAM)");
+        return;
+    }
     long nc = sysconf(_SC_NPROCESSORS_ONLN);
     int sxsg = (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull;
     int nt = (!sxsg && nc >= 8 && vk_sys_ram_mb() > 6656) ? 2 : 1;
-    const char *pte = getenv("DM_VK_PREWARM_THREADS");
-    if (pte && atoi(pte) > 0) nt = atoi(pte) > 4 ? 4 : atoi(pte);
+    if (pte_n > 0) nt = pte_n > 4 ? 4 : pte_n;
     VKLOG("prewarm: %zu recorded pipelines on %d threads", g_pw_n, nt);
     for (int i = 0; i < nt; i++) { pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, prewarm_thread, NULL); pthread_attr_destroy(&a); }
 }

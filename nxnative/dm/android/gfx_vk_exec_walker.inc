@@ -133,7 +133,7 @@ static void exec_ops(const uint8_t *p) {
             case 2: { chmask_st mask; memcpy(&mask, s->bytes, sizeof mask); if (S.chmask.mask != mask.mask) { bind_chmask(mask.mask); g_pipe_gen++; } break; }
             case 3: if (memcmp(&S.ms, s->bytes, sizeof S.ms)) { memcpy(&S.ms, s->bytes, sizeof S.ms); g_pipe_gen++; } break;
             case 4: if (memcmp(&S.poly, s->bytes, sizeof S.poly)) { memcpy(&S.poly, s->bytes, sizeof S.poly); g_pipe_gen++; } break;
-            case 5: if (memcmp(&S.ds, s->bytes, sizeof S.ds)) { memcpy(&S.ds, s->bytes, sizeof S.ds); g_pipe_gen++; if (S.pass_open == 1 && P_dep_detached && (S.ds.dt || S.ds.dw || S.ds.st)) vk_end_pass(); } break;
+            case 5: if (memcmp(&S.ds, s->bytes, sizeof S.ds)) { memcpy(&S.ds, s->bytes, sizeof S.ds); g_pipe_gen++; if (S.pass_open == 1 && P_dep_detached && (S.ds.dt || S.ds.dw || S.ds.st)) vk_end_pass(); if (S.pass_open == 1 && ((P_dep_ro && S.ds.dw) || (P_sten_ro && S.ds.st))) vk_end_pass(); } break;
             }
             break; }
         case OP_BIND_VATTR: { const p_bind_vattr *v = (const p_bind_vattr *)a; uint32_t nw[16] = {0}; for (int i = 0; i < v->n && v->first + i < 16; i++) nw[v->first + i] = v->st[i];
@@ -160,11 +160,15 @@ static void exec_ops(const uint8_t *p) {
         case OP_DRAW_IDX: { if (g_rc_skip) break; p_draw_idx t; const p_draw_idx *d = draw_idx_rec(a, h.size, &t); uint64_t before = g_vkst.draws; draw_idx(d);
             pixel_history_record(4, g_draw_i - 1, g_vkst.draws != before, d->count, d->instances, d->ibuf, d->base_vertex); break; }
         case OP_DISPATCH: dispatch((const p_dispatch *)a); break;
-        case OP_BARRIER: {   // the pass ends at every barrier: kept across XC3's fragment- and primitive-order barriers (0x1 0x2 0x4) its characters drew torn in some frames
+        case OP_BARRIER: {   // keep pass open across safe order/invalidate barriers when g_order_keep is active and the pass has no shader-memory or TF writes
             int32_t bits = *(const int32_t *)a;
-            if (g_x_listpasses) VKLOG("    barrier %#x%s", bits, g_order_keep && S.pass_open == 1 && !(bits & ~0x7) ? " (order only: decided at the next draw)" : "");
-            if (g_order_keep && S.pass_open == 1 && !(bits & ~0x7)) { g_order_pending = 1; break; }   // (g_order_keep)
-            vk_end_pass(); vk_img_barrier_dedup(vk_cmd()); g_order_pending = 0; break; }
+            int keep = g_order_keep && S.pass_open == 1 && !g_pass_wmem && !g_tf_in_pass && !(bits & ~order_keep_mask());
+            if (g_x_listpasses) VKLOG("    barrier %#x%s", bits, keep ? " (order only: decided at the next draw)" : "");
+            if (keep) { g_order_pending = 1; break; }
+            vk_end_pass();
+            if (g_narrow_op_bar) vk_img_barrier_nvn(vk_cmd(), bits);
+            else vk_img_barrier_dedup(vk_cmd());
+            g_order_pending = 0; break; }
         case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: {   // bound handles were rebased when recorded (hle_nvn.c bind_handles); handles read from memory are rebased by these (mem_handle)
             const p_set_pool *sp = (const p_set_pool *)a; int base = sp->pool ? nvn_dpool_base(sp->pool, h.op == OP_SET_TEX_POOL) : 0;
             if (h.op == OP_SET_TEX_POOL) g_pool_tex_base = base; else g_pool_samp_base = base;

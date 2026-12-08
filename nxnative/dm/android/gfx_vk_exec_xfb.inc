@@ -444,7 +444,8 @@ static void *compute_warm(void *arg) {
         int vk_shader_keys(uint32_t stage, uint64_t *out, int max); n = vk_shader_keys(5, keys, 4096);
         // A bundle with many compute shaders is left to the replay: Monster Hunter Rise's (4096 or more) held ~550 MB more from the title on, and a Retroid Pocket 5
         // (Adreno 650, 8 GB) ran out of GPU memory loading the first area (vkAllocateMemory -2 at a 4 MB pool). DM_VK_COMPUTE_WARM_MAX (start-up, default 256): the most made ahead
-        const char *e = getenv("DM_VK_COMPUTE_WARM_MAX"); int cap = e ? atoi(e) : 256;
+        int def_cap = (vk_sys_ram_mb() <= 6656ull || vk_is_mali() || vk_is_adreno6xx()) ? 64 : 256;
+        const char *e = getenv("DM_VK_COMPUTE_WARM_MAX"); int cap = e ? atoi(e) : def_cap;
         if (n > cap) { VKLOG("compute pipelines made ahead: none, the bundle has %d%s compute shaders (more than %d, DM_VK_COMPUTE_WARM_MAX)", n, n == 4096 ? " or more" : "", cap); return NULL; }
     }
     int made = 0, raced = 0, failed = 0; uint64_t t0 = tick();
@@ -496,7 +497,7 @@ static void compute_warm_start(void) {
         if (rec && alt_e && atoi(alt_e)) { fclose(rec); rec = NULL; }
         cpipe_record_init(rec, g_cpw, g_cpw_n);
     }
-    if (getenv("DM_VK_NOPREWARM")) return;
+    if (getenv("DM_VK_NOPREWARM") || vk_sys_ram_mb() <= 4608ull) return;
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, compute_warm, NULL); pthread_attr_destroy(&a);
 }
 static nvn_hmap g_cpipe_rec_seen = {.klen = 24};

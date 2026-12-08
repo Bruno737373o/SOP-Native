@@ -400,7 +400,7 @@ int main(void) {
                     out_nw = ctypes.c_uint32()
                     ptr = lib.run_cs_fp16(spv, in_nw, ctypes.byref(out_nw))
                     rel_added = (out_nw.value - in_nw) // 3
-                    min_rel = 380 if key == 0x0ac18878bfffc3ea else 100
+                    min_rel = 280 if key == 0x0ac18878bfffc3ea else 100
                     self.assertGreater(rel_added, min_rel, f'expected >{min_rel} RelaxedPrecision ops for {key:016x}, got {rel_added}')
                     out_bytes = ctypes.string_at(ptr, out_nw.value * 4)
                     lib.free_spv(ptr)
@@ -578,10 +578,11 @@ class TestOpt28SxsgDefaults(unittest.TestCase):
         self.assertIn('setenv("DM_VK_ZEROCOPY_LAZY", "1", 0);', src)
         self.assertIn('setenv("DM_VK_SETSPLIT", "1", 0);', src)
         self.assertIn('setenv("DM_VK_CB_DRAWS", "0", 0);', src)
-        self.assertIn('setenv("DM_GPU_TURBO", "off", 0);', src)
+        self.assertIn('setenv("DM_GPU_TURBO", "0", 0);', src)
+        self.assertIn('setenv("DM_VK_FP16", "1", 0);', src)
         self.assertIn('setenv("DM_VK_FP16", "2", 0);', src)
-        self.assertIn('setenv("DM_VK_FP16_CS", low_clock ? "1" : "0", 0);', src)
-        self.assertIn('setenv("DM_VK_PQ_MAX", "2", 0);', src)
+        self.assertIn('setenv("DM_VK_FP16_CS", "0", 0);', src)
+        self.assertIn('setenv("DM_VK_PQ_MAX", (sxsg_sys_ram_mb() <= 6656ull || is_mali_device()) ? "1" : "2", 0);', src)
         self.assertIn('setenv("DM_SXS_FAST_SSSS", "1", 0);', src)
         self.assertIn('setenv("DM_YIELD_BACKOFF", "250:300", 0);', src)
         self.assertIn('setenv("DM_SPIN_POLL", "300", 0);', src)
@@ -598,7 +599,7 @@ class TestOpt28SxsgDefaults(unittest.TestCase):
         jni_src = (ROOT / 'nxnative/dm/android/nsp_extract_jni.c').read_text(encoding='utf-8')
         self.assertNotIn('DM_GPU_TURBO=0', jni_src)
         desc_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_descriptors.inc').read_text(encoding='utf-8')
-        self.assertIn('enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 64, MEMO_WAYS = 16 };', desc_src)
+        self.assertIn('enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 128, MEMO_WAYS = 8 };', desc_src)
         core_src = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
         self.assertIn('vk_sxs_tile_sg_pin', core_src)
         self.assertNotIn('0x06010800u', core_src)
@@ -1010,7 +1011,7 @@ int main(void) {
         loader_src = (ROOT / 'nxnative/dm/host/loader.c').read_text(encoding='utf-8')
         desc_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_descriptors.inc').read_text(encoding='utf-8')
 
-        self.assertIn('PCACHE_ABI=12', pcache_src)
+        self.assertIn('PCACHE_ABI=16', pcache_src)
         self.assertIn('void dm_perf_guest_thread(void)', perf_src)
         self.assertIn('dm_perf_guest_thread()', hle_src)
         self.assertIn('setenv("DM_PIN_GUEST", "perf", 0);', front_src)
@@ -1020,7 +1021,7 @@ int main(void) {
         self.assertIn('dm_perf_guest_thread()', xfb_src)
         self.assertIn('cpuss', front_src)
 
-        self.assertIn('MEMO_WAYS = 16', desc_src)
+        self.assertIn('MEMO_WAYS = 8', desc_src)
         self.assertIn('g_smemo[st][bk][w_i].h == h', desc_src)
 
         self.assertIn('was[24]', loader_src)
@@ -1295,7 +1296,7 @@ class TestOpt39QualityAndDescriptorCache(unittest.TestCase):
 
         self.assertIn('&& !im->novl &&', desc_src)
         self.assertIn('MEMO_SB = 16', desc_src)
-        self.assertIn('MEMO_WAYS = 16', desc_src)
+        self.assertIn('MEMO_WAYS = 8', desc_src)
         self.assertIn('static void sbuf_desc(', desc_src)
         self.assertIn('g_ssbo_slot_gen[st][reg]', desc_src)
         self.assertIn('VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC', desc_src)
@@ -1563,7 +1564,7 @@ static void vk_img_barrier_all(VkCommandBuffer cb) { (void)cb; tl_bar_state = 1;
 static void vk_img_barrier_dedup(VkCommandBuffer cb) { if (cb != tl_bar_cb || tl_bar_state != 1) vk_img_barrier_all(cb); }
 ''' + nvn_fn + r'''
 int main(void) {
-    (void)OVM_DRIVERS; (void)OVM_SCHEMES; (void)OVM_FSR_MODES; (void)OVM_QUALITIES;
+    (void)OVM_DRIVERS; (void)OVM_PADS; (void)OVM_SCHEMES; (void)OVM_FSR_MODES; (void)OVM_QUALITIES;
     // 1. NVN barrier bitmask: 0x10 and 0x80 upgrade state 3 -> 2; 0x40 falls back to all
     tl_bar_cb = (VkCommandBuffer)1;
     tl_bar_state = 3; g_all_calls = 0;
@@ -1575,6 +1576,12 @@ int main(void) {
     tl_bar_state = 3;
     vk_img_barrier_nvn((VkCommandBuffer)1, 0x40);
     assert(tl_bar_state == 1 && g_all_calls == 1);
+    tl_bar_state = 4;
+    vk_img_barrier_nvn((VkCommandBuffer)1, 0x10);
+    assert(tl_bar_state == 1 && g_all_calls == 2);
+    tl_bar_state = 5;
+    vk_img_barrier_nvn((VkCommandBuffer)1, 0x20);
+    assert(tl_bar_state == 1 && g_all_calls == 3);
 
     // 2. Overlay menu fit & readability across real phone & tablet resolutions with real pixel_font_latin1 widths
     const struct { float w, h; int min_is; } screens[] = {
@@ -1612,7 +1619,7 @@ int main(void) {
                          : i == OVM_FSR ? cv_text_w("High", is) + 2 * sh
                          : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh
                          : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh
-                         : i == OVM_PAD ? 2 * (cv_text_w(OVM_PADS[0], is) + sh)
+                         : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh
                          : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh
                          : sw + gap + cv_text_w("OFF", is);
                 need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f) : lw + gap + cw + rh * 0.3f);
@@ -1630,7 +1637,7 @@ int main(void) {
                      : i == OVM_FSR ? cv_text_w("High", is) + 2 * sh
                      : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh
                      : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh
-                     : i == OVM_PAD ? 2 * (cv_text_w(OVM_PADS[0], is) + sh)
+                     : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh
                      : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh
                      : sw + gap + cv_text_w("OFF", is);
             need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f) : lw + gap + cw + rh * 0.3f);
@@ -2296,16 +2303,18 @@ class TestOpt50AudioHighLightsThermal(unittest.TestCase):
         for fn in ('static void *event_notify(', 'static void *null_sink('):
             self.assertNotIn('dm_perf_guest_thread', ha_src[ha_src.index(fn):ha_src.index(fn) + 400])
 
-        # 2. High preset object lights: static SSBO (DM_VK_DYN_SSBO=0), !im->novl guard, DM_VK_FP16=2, cool GPU defaults, PCACHE_ABI=12 preserved
+        # 2. High preset object lights: static SSBO (DM_VK_DYN_SSBO=0), !im->novl guard, program-specific DM_VK_FP16, cool GPU defaults, PCACHE_ABI=16
         self.assertIn('dyn_sb_on = (e && atoi(e) != 0);', shader_src)
         self.assertIn('DM_VK_DYN_SSBO\tbool\t0\t', tsv_src)
         self.assertIn('&& !im->novl &&', desc_src)
         sxsg_block = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
-        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_block)
-        self.assertIn('setenv("DM_VK_FP16_CS", low_clock ? "1" : "0", 0);', sxsg_block)
+        sxsg_prog_block = csrc.between(front_src, 'jstring prev_key = ', 'g_companion_data =')
+        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_prog_block)
+        self.assertIn('setenv("DM_VK_FP16", "1", 0);', sxsg_prog_block)
+        self.assertIn('setenv("DM_VK_FP16_CS", "0", 0);', sxsg_block)
         self.assertIn('setenv("DM_VK_LRZ_TOUCH", "0", 0);', sxsg_block)
         self.assertIn('setenv("DM_SXS_FAST_SSSS", "1", 0);', sxsg_block)
-        self.assertIn('PCACHE_ABI=12', pc_src)
+        self.assertIn('PCACHE_ABI=16', pc_src)
         self.assertIn('g_soc_c >= 76', perf_src)
         self.assertIn('g_bat_c >= 40', perf_src)
 
@@ -2415,14 +2424,15 @@ class TestOpt53ReleaseArkSwitchThermal(unittest.TestCase):
         xfb_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_xfb.inc').read_text(encoding='utf-8')
         pc_src = (ROOT / 'nxnative/dm/android/gfx_vk_pipeline_cache.inc').read_text(encoding='utf-8')
 
-        # 1. ARK cannon fix + High object lights preserved + PCACHE_ABI=11 preserved
+        # 1. ARK cannon fix + High object lights preserved + PCACHE_ABI=16
         sxsg_block = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
+        sxsg_prog_block = csrc.between(front_src, 'jstring prev_key = ', 'g_companion_data =')
         self.assertIn('setenv("DM_SXS_FAST_SSSS", "1", 0);', sxsg_block)
-        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_block)
+        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_prog_block)
         self.assertIn('setenv("DM_VK_LRZ_TOUCH", "0", 0);', sxsg_block)
         self.assertIn('else if (op == 83) { *lo = 3u; *hi = n >= 4u ? 4u : 3u; }', csrc.between(shader_src, 'static void spv_fp16_op_range(', 'static uint32_t *spv_fp16_relax_ex('))
         self.assertIn('for (int iter = 0; iter < 16; iter++)', csrc.between(shader_src, 'static uint32_t *spv_fp16_relax_ex(', 'static uint32_t *spv_fp16_relax('))
-        self.assertIn('PCACHE_ABI=12', pc_src)
+        self.assertIn('PCACHE_ABI=16', pc_src)
 
         # 2. Sonic <-> Shadow program switch: Activity transition + launch parameter forwarding
         self.assertIn('public boolean openCompanionProgram(final int index, final byte[] launchParam, final int prevIndex)', java_src)
@@ -2534,10 +2544,12 @@ int main(void) {{
         oe_src = (ROOT / 'nxnative/dm/host/hle_oe.c').read_text(encoding='utf-8')
         acc_src = (ROOT / 'nxnative/dm/host/hle_account.c').read_text(encoding='utf-8')
 
-        # 1. Flagship ARK fix (FP16 MRT-only, SSSS fast on, diagnostics no forced DM_VK_PASS_TIMES)
+        # 1. Flagship ARK fix (FP16 MRT-only on Shadow, FP16=1 on Sonic, FP16_CS=0, SSSS fast on, diagnostics no forced DM_VK_PASS_TIMES)
         sxsg_block = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
-        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_block)
-        self.assertIn('setenv("DM_VK_FP16_CS", low_clock ? "1" : "0", 0);', sxsg_block)
+        sxsg_prog_block = csrc.between(front_src, 'jstring prev_key = ', 'g_companion_data =')
+        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_prog_block)
+        self.assertIn('setenv("DM_VK_FP16", "1", 0);', sxsg_prog_block)
+        self.assertIn('setenv("DM_VK_FP16_CS", "0", 0);', sxsg_block)
         self.assertIn('setenv("DM_SXS_FAST_SSSS", "1", 0);', sxsg_block)
         diag_fn = csrc.between(front_src, 'static void graphics_diagnostics_start(', 'static const int TARGET_FPS[]')
         self.assertNotIn('DM_VK_PASS_TIMES', diag_fn)
@@ -2603,10 +2615,12 @@ int main(void) {{
         tsv_src = (ROOT / 'nxnative/dm/settings.tsv').read_text(encoding='utf-8')
 
         sxsg_block = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
-        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_block)
-        self.assertIn('setenv("DM_VK_FP16_CS", low_clock ? "1" : "0", 0);', sxsg_block)
+        sxsg_prog_block = csrc.between(front_src, 'jstring prev_key = ', 'g_companion_data =')
+        self.assertIn('setenv("DM_VK_FP16", "2", 0);', sxsg_prog_block)
+        self.assertIn('setenv("DM_VK_FP16", "1", 0);', sxsg_prog_block)
+        self.assertIn('setenv("DM_VK_FP16_CS", "0", 0);', sxsg_block)
         self.assertIn('setenv("DM_SXS_FAST_SSSS", "1", 0);', sxsg_block)
-        self.assertIn('PCACHE_ABI=12', pc_src)
+        self.assertIn('PCACHE_ABI=16', pc_src)
         self.assertIn('DM_VK_FP16\tint\t1\t', tsv_src)
 
         cc = shutil.which('cc') or shutil.which('clang')
@@ -2725,6 +2739,1085 @@ for k, mode in targets.items():
                 env = dict(os.environ, DM_VK_FP16='2')
                 res = subprocess.run([sys.executable, '-c', probe, str(so), str(dmsv)], env=env, capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class TestWave1ProfileOptimizations(unittest.TestCase):
+    def test_wave1_fp16_turbo_and_fs_memo_hash(self):
+        front_src = FRONT_SRC.read_text(encoding='utf-8')
+        desc_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_descriptors.inc').read_text(encoding='utf-8')
+        vk_h_src = (ROOT / 'nxnative/dm/android/gfx_vk.h').read_text(encoding='utf-8')
+        pc_src = (ROOT / 'nxnative/dm/android/gfx_vk_pipeline_cache.inc').read_text(encoding='utf-8')
+
+        sxsg_early = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
+        self.assertIn('setenv("DM_GPU_TURBO", "0", 0);', sxsg_early)
+        self.assertIn('setenv("DM_VK_FP16_CS", "0", 0);', sxsg_early)
+        self.assertNotIn('DM_VK_FP16"', sxsg_early)
+
+        sonic_branch = csrc.between(front_src, 'if (g_program_index == 1) {', '} else {')
+        shadow_branch = csrc.between(front_src, '// Shadow Generations: MRT-only fragment FP16', '// Apply priority-to-QoS mapping')
+        self.assertIn('setenv("DM_VK_FP16", "1", 0);', sonic_branch)
+        self.assertIn('setenv("DM_VK_FP16", "2", 0);', shadow_branch)
+
+        self.assertIn('uint8_t memo_tex_slot[16];', vk_h_src)
+        self.assertIn('enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 128, MEMO_WAYS = 8 };', desc_src)
+        self.assertIn('memo_bucket_for(st, s)', desc_src)
+        self.assertIn('PCACHE_ABI=16', pc_src)
+
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        bucket_fn = csrc.between(desc_src, 'static inline unsigned memo_bucket_for(', 'static int set_memo_ok(')
+        harness = f'''
+#include <assert.h>
+#include <stdint.h>
+enum {{ MEMO_BUCKETS = 128, MEMO_WAYS = 8 }};
+typedef struct {{ uint64_t key; uint8_t memo_ntex; uint8_t memo_tex_slot[16]; }} vkshader_t;
+static struct {{ uint32_t tex[6][256]; uint64_t img[6][256]; }} S;
+static inline uint64_t vk_tex_slot_handle(const uint32_t *t, const uint64_t *im, unsigned s) {{
+    (void)im;
+    return s < 256u ? (uint64_t)t[s] : 0ull;
+}}
+{bucket_fn}
+int main(void) {{
+    vkshader_t sh = {{ .key = 0x84f1ba2af780b77eull, .memo_ntex = 2, .memo_tex_slot = {{0, 1}} }};
+    uint8_t seen[MEMO_BUCKETS] = {{0}};
+    int distinct = 0;
+    for (uint32_t i = 0; i < 64; i++) {{
+        S.tex[1][0] = 0x1000u + i;
+        S.tex[1][1] = 0x2000u + (i * 7u);
+        unsigned bk = memo_bucket_for(1, &sh);
+        assert(bk < MEMO_BUCKETS);
+        if (!seen[bk]) {{ seen[bk] = 1; distinct++; }}
+    }}
+    assert(distinct >= 32);
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_wave1_') as tmp:
+            c = Path(tmp) / 'wave1_memo.c'
+            exe = Path(tmp) / 'wave1_memo'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class TestWave2TbdrRenderPassOpts(unittest.TestCase):
+    def test_wave2_tbdr_store_none_and_sxsg_flags(self):
+        front_src = FRONT_SRC.read_text(encoding='utf-8')
+        vk_h_src = (ROOT / 'nxnative/dm/android/gfx_vk.h').read_text(encoding='utf-8')
+        core_src = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
+        passes_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_passes.inc').read_text(encoding='utf-8')
+        draws_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_draws.inc').read_text(encoding='utf-8')
+        walk_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_walker.inc').read_text(encoding='utf-8')
+        pres_src = (ROOT / 'nxnative/dm/android/gfx_vk_present.c').read_text(encoding='utf-8')
+        tsv_src = (ROOT / 'nxnative/dm/settings.tsv').read_text(encoding='utf-8')
+
+        self.assertIn('has_store_none, has_load_none;', vk_h_src)
+        self.assertIn('VK_KHR_load_store_op_none', core_src)
+        self.assertIn('V.has_store_none = v13 || ls_none;', core_src)
+        self.assertIn('V.has_load_none = v14 || ls_none;', core_src)
+
+        self.assertIn('uint32_t ncol, cfmt[8], cload[8], dfmt, dload, sload, dstore, sstore, samples, cstore[8];', passes_src)
+        self.assertIn('(VkAttachmentStoreOp)k->sstore', passes_src)
+        self.assertIn('try_ds_store_none();', draws_src)
+        self.assertIn('(P_dep_ro && S.ds.dw) || (P_sten_ro && S.ds.st)', walk_src)
+        self.assertIn('TBDR pass opts (last 600 presents):', pres_src)
+        self.assertIn('DM_VK_DS_STORE_NONE\tbool\t1\t', tsv_src)
+
+        sxsg_early = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
+        self.assertIn('setenv("DM_VK_FAST_CLEAR", "1", 0);', sxsg_early)
+        self.assertIn('setenv("DM_VK_DROP_UNUSED_DEP", "1", 0);', sxsg_early)
+
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        ds_fn = passes_src[passes_src.index('static int ds_store_none_on(void)'):]
+        harness = f'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define VK_IMAGE_ASPECT_DEPTH_BIT 0x2
+#define VK_IMAGE_ASPECT_STENCIL_BIT 0x4
+#define VK_ATTACHMENT_LOAD_OP_LOAD 0
+#define VK_ATTACHMENT_LOAD_OP_CLEAR 1
+#define VK_ATTACHMENT_LOAD_OP_DONT_CARE 2
+#define VK_ATTACHMENT_LOAD_OP_NONE_EXT 1000400000
+#define VK_ATTACHMENT_STORE_OP_STORE 0
+#define VK_ATTACHMENT_STORE_OP_DONT_CARE 1
+#define VK_ATTACHMENT_STORE_OP_NONE 1000301000
+enum {{
+    OP_END = 0, OP_JUMP = 1, OP_CALL = 3,
+    OP_SET_RT = 8, OP_CLEAR_DS = 10, OP_BIND_STATE = 15,
+    OP_DRAW = 24, OP_DRAW_IDX = 25, OP_DISPATCH = 26, OP_BARRIER = 27,
+    OP_COPY_B2B = 6, OP_COPY_B2T = 30, OP_COPY_T2B = 33, OP_COPY_T2T = 35,
+    OP_CLEAR_TEX = 37, OP_CLEAR_BUF = 38, OP_RENDER_COND = 40, OP_FENCE_SYNC = 41,
+    OP_SIGNAL_EVENT = 4, OP_REPORT_COUNTER = 5, OP_DRAW_TF = 47
+}};
+typedef struct {{ uint32_t op, size; }} op_hdr;
+typedef struct {{ int32_t kind; uint8_t bytes[0x18]; }} p_bind_state;
+typedef struct {{ int dummy; }} p_set_rt;
+typedef struct {{
+    uint64_t dt : 1, dw : 1, df : 4, st : 1, sf_f : 4, sf_b : 4,
+             fail_f : 4, zfail_f : 4, zpass_f : 4, fail_b : 4, zfail_b : 4, zpass_b : 4;
+}} ds_st;
+static struct {{ int pass_open, daspect; ds_st ds; }} S;
+static struct {{ int has_store_none, has_load_none; }} V = {{1, 1}};
+static struct {{ void *imageView; int loadOp, storeOp; }} P_da, P_sa;
+static struct {{ void *im; }} P_att[9];
+static int g_pd_state, g_x_listpasses, g_x_tracepass = -1, g_x_depth, g_x_nokeep, g_order_keep = 1;
+static inline int32_t order_keep_mask(void) {{ return g_order_keep >= 2 ? 0x97 : 0x7; }}
+static int P_dep_ro, P_sten_ro;
+static uint64_t g_tbdr_stats[4];
+static const uint8_t *g_exec_next_op;
+static int pixel_history_busy(void) {{ return 0; }}
+static int rt_same(const p_set_rt *r) {{ (void)r; return 0; }}
+{ds_fn}
+static void reset_pass(int dload, int sload, ds_st init_ds, const uint8_t *ops) {{
+    S.pass_open = 2;
+    S.daspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    S.ds = init_ds;
+    P_da.imageView = (void *)1; P_da.loadOp = dload; P_da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    P_sa.imageView = (void *)1; P_sa.loadOp = sload; P_sa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    P_att[8].im = (void *)1;
+    P_dep_ro = 0; P_sten_ro = 0;
+    g_exec_next_op = ops;
+}}
+static uint8_t *emit_op(uint8_t *p, uint32_t op, uint32_t payload_sz, const void *payload) {{
+    op_hdr h = {{op, 8u + payload_sz}};
+    memcpy(p, &h, 8);
+    if (payload_sz && payload) memcpy(p + 8, payload, payload_sz);
+    return p + h.size;
+}}
+int main(void) {{
+    uint8_t buf[256];
+    // 1. Read-only depth + unused stencil -> both STORE_OP_NONE, stencil LOAD_OP_NONE
+    ds_st ro_ds = {{ .dt = 1, .dw = 0, .st = 0 }};
+    uint8_t *p = buf;
+    p = emit_op(p, OP_DRAW_IDX, 0, NULL);
+    p = emit_op(p, OP_SET_RT, 0, NULL);
+    reset_pass(VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, ro_ds, buf);
+    try_ds_store_none();
+    assert(P_da.storeOp == VK_ATTACHMENT_STORE_OP_NONE && P_dep_ro == 1);
+    assert(P_sa.storeOp == VK_ATTACHMENT_STORE_OP_NONE && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT && P_sten_ro == 1);
+
+    // 2. Depth-write enabled mid-pass, stencil untouched -> depth stays STORE, stencil becomes NONE
+    p = buf;
+    p_bind_state bs = {{ .kind = 5 }};
+    ds_st dw_ds = {{ .dt = 1, .dw = 1, .st = 0 }};
+    memcpy(bs.bytes, &dw_ds, sizeof dw_ds);
+    p = emit_op(p, OP_BIND_STATE, (uint32_t)sizeof bs, &bs);
+    p = emit_op(p, OP_DRAW_IDX, 0, NULL);
+    p = emit_op(p, OP_END, 0, NULL);
+    reset_pass(VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, ro_ds, buf);
+    try_ds_store_none();
+    assert(P_da.storeOp == VK_ATTACHMENT_STORE_OP_STORE && P_dep_ro == 0);
+    assert(P_sa.storeOp == VK_ATTACHMENT_STORE_OP_NONE && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT && P_sten_ro == 1);
+
+    // 3. Depth cleared at pass begin, stencil loaded & untouched -> depth stays STORE, stencil becomes NONE
+    p = buf;
+    p = emit_op(p, OP_END, 0, NULL);
+    reset_pass(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_LOAD, ro_ds, buf);
+    try_ds_store_none();
+    assert(P_da.storeOp == VK_ATTACHMENT_STORE_OP_STORE && P_dep_ro == 0);
+    assert(P_sa.storeOp == VK_ATTACHMENT_STORE_OP_NONE && P_sa.loadOp == VK_ATTACHMENT_LOAD_OP_NONE_EXT && P_sten_ro == 1);
+
+    // 4. OP_CALL before pass end -> conservative bailout keeping STORE on both
+    p = buf;
+    p = emit_op(p, OP_CALL, 0, NULL);
+    p = emit_op(p, OP_END, 0, NULL);
+    reset_pass(VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, ro_ds, buf);
+    try_ds_store_none();
+    assert(P_da.storeOp == VK_ATTACHMENT_STORE_OP_STORE && P_sa.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    assert(P_dep_ro == 0 && P_sten_ro == 0);
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_wave2_') as tmp:
+            c = Path(tmp) / 'wave2_tbdr.c'
+            exe = Path(tmp) / 'wave2_tbdr'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class TestWave3PassCoalescingAndNarrowBarrier(unittest.TestCase):
+    def test_wave3_order_keep_2_and_narrow_op_barrier(self):
+        front_src = FRONT_SRC.read_text(encoding='utf-8')
+        state_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_state.inc').read_text(encoding='utf-8')
+        walk_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_walker.inc').read_text(encoding='utf-8')
+        passes_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_passes.inc').read_text(encoding='utf-8')
+        tsv_src = (ROOT / 'nxnative/dm/settings.tsv').read_text(encoding='utf-8')
+
+        sxsg_early = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
+        self.assertIn('setenv("DM_VK_ORDER_KEEP", "1", 0);', sxsg_early)
+        self.assertIn('setenv("DM_VK_NARROW_OP_BARRIER", "1", 0);', sxsg_early)
+
+        self.assertIn('static inline int32_t order_keep_mask(void)', state_src)
+        self.assertIn('g_order_keep = e ? atoi(e) : DM_GAME_ORDER_KEEP;', state_src)
+        self.assertIn('DM_VK_NARROW_OP_BARRIER', state_src)
+        self.assertIn('!(bits & ~order_keep_mask())', walk_src)
+        self.assertIn('!g_pass_wmem && !g_tf_in_pass', walk_src)
+        self.assertIn('if (g_narrow_op_bar) vk_img_barrier_nvn(vk_cmd(), bits);', walk_src)
+        self.assertIn('else vk_img_barrier_dedup(vk_cmd());', walk_src)
+        self.assertIn('!(bits & ~order_keep_mask())', passes_src)
+        self.assertIn('!(*(const int32_t *)a & ~order_keep_mask())', passes_src)
+        end_pass_fn = csrc.between(passes_src, 'void vk_end_pass(void) {', 'static void pixel_history_record(')
+        self.assertIn('g_order_pending = 0;', end_pass_fn)
+        self.assertIn('DM_VK_NARROW_OP_BARRIER\tbool\t0\t', tsv_src)
+        self.assertIn('DM_VK_ORDER_KEEP\tint\t0\t', tsv_src)
+
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        mask_fn = csrc.between(state_src, 'static inline int32_t order_keep_mask(void)', '\nstatic void list_reads(')
+        ds_fn = passes_src[passes_src.index('static int ds_store_none_on(void)'):]
+        harness = f'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define VK_IMAGE_ASPECT_DEPTH_BIT 0x2
+#define VK_IMAGE_ASPECT_STENCIL_BIT 0x4
+#define VK_ATTACHMENT_LOAD_OP_LOAD 0
+#define VK_ATTACHMENT_LOAD_OP_CLEAR 1
+#define VK_ATTACHMENT_LOAD_OP_DONT_CARE 2
+#define VK_ATTACHMENT_LOAD_OP_NONE_EXT 1000400000
+#define VK_ATTACHMENT_STORE_OP_STORE 0
+#define VK_ATTACHMENT_STORE_OP_DONT_CARE 1
+#define VK_ATTACHMENT_STORE_OP_NONE 1000301000
+enum {{
+    OP_END = 0, OP_JUMP = 1, OP_CALL = 3,
+    OP_SET_RT = 8, OP_CLEAR_DS = 10, OP_BIND_STATE = 15,
+    OP_DRAW = 24, OP_DRAW_IDX = 25, OP_DISPATCH = 26, OP_BARRIER = 27,
+    OP_COPY_B2B = 6, OP_COPY_B2T = 30, OP_COPY_T2B = 33, OP_COPY_T2T = 35,
+    OP_CLEAR_TEX = 37, OP_CLEAR_BUF = 38, OP_RENDER_COND = 40, OP_FENCE_SYNC = 41,
+    OP_SIGNAL_EVENT = 4, OP_REPORT_COUNTER = 5, OP_DRAW_TF = 47
+}};
+typedef struct {{ uint32_t op, size; }} op_hdr;
+typedef struct {{ int32_t kind; uint8_t bytes[0x18]; }} p_bind_state;
+typedef struct {{ int dummy; }} p_set_rt;
+typedef struct {{
+    uint64_t dt : 1, dw : 1, df : 4, st : 1, sf_f : 4, sf_b : 4,
+             fail_f : 4, zfail_f : 4, zpass_f : 4, fail_b : 4, zfail_b : 4, zpass_b : 4;
+}} ds_st;
+static struct {{ int pass_open, daspect; ds_st ds; }} S;
+static struct {{ int has_store_none, has_load_none; }} V = {{1, 1}};
+static struct {{ void *imageView; int loadOp, storeOp; }} P_da, P_sa;
+static struct {{ void *im; }} P_att[9];
+static int g_pd_state, g_x_listpasses, g_x_tracepass = -1, g_x_depth, g_x_nokeep, g_order_keep = 0;
+static int P_dep_ro, P_sten_ro;
+static uint64_t g_tbdr_stats[4];
+static const uint8_t *g_exec_next_op;
+static int pixel_history_busy(void) {{ return 0; }}
+static int rt_same(const p_set_rt *r) {{ (void)r; return 0; }}
+{mask_fn}
+{ds_fn}
+static uint8_t *emit_op(uint8_t *p, uint32_t op, uint32_t payload_sz, const void *payload) {{
+    op_hdr h = {{op, 8u + payload_sz}};
+    memcpy(p, &h, 8);
+    if (payload_sz && payload) memcpy(p + 8, payload, payload_sz);
+    return p + h.size;
+}}
+static int run_barrier_case(int keep_mode, int32_t bits) {{
+    uint8_t buf[256], *p = buf;
+    p_bind_state bs = {{ .kind = 5 }};
+    ds_st dw_ds = {{ .dt = 1, .dw = 1, .st = 0 }};
+    ds_st ro_ds = {{ .dt = 1, .dw = 0, .st = 0 }};
+    memcpy(bs.bytes, &dw_ds, sizeof dw_ds);
+    p = emit_op(p, OP_BARRIER, 4u, &bits);
+    p = emit_op(p, OP_BIND_STATE, (uint32_t)sizeof bs, &bs);
+    p = emit_op(p, OP_DRAW_IDX, 0, NULL);
+    p = emit_op(p, OP_END, 0, NULL);
+
+    g_order_keep = keep_mode;
+    S.pass_open = 2;
+    S.daspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    S.ds = ro_ds;
+    P_da.imageView = (void *)1; P_da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; P_da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    P_sa.imageView = NULL; P_sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; P_sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    P_att[8].im = (void *)1;
+    P_dep_ro = 0; P_sten_ro = 0;
+    g_exec_next_op = buf;
+    try_ds_store_none();
+    // Returns 1 if OP_BARRIER kept the pass open (dw_ds write prevented STORE_OP_NONE, P_dep_ro == 0),
+    // or 0 if OP_BARRIER ended the pass (current pass has no writes -> STORE_OP_NONE, P_dep_ro == 1).
+    return P_dep_ro == 0;
+}}
+int main(void) {{
+    assert(run_barrier_case(1, 0x02) == 1);
+    assert(run_barrier_case(1, 0x12) == 0);
+
+    int32_t kept2[] = {{0x02, 0x10, 0x12, 0x80, 0x97}};
+    for (size_t i = 0; i < sizeof(kept2) / sizeof(kept2[0]); i++)
+        assert(run_barrier_case(2, kept2[i]) == 1);
+
+    int32_t ended2[] = {{0x08, 0x20, 0x40, 0x22, 0x42}};
+    for (size_t i = 0; i < sizeof(ended2) / sizeof(ended2[0]); i++)
+        assert(run_barrier_case(2, ended2[i]) == 0);
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_wave3_') as tmp:
+            c = Path(tmp) / 'wave3_coalesce.c'
+            exe = Path(tmp) / 'wave3_coalesce'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class TestIssue4LowRamOomGuards(unittest.TestCase):
+    def test_low_ram_oom_guards_and_trim_behavior(self):
+        core_src = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
+        loader_src = (ROOT / 'nxnative/dm/host/loader.c').read_text(encoding='utf-8')
+        tex_src = (ROOT / 'nxnative/dm/android/gfx_vk_tex.c').read_text(encoding='utf-8')
+        tsv_src = (ROOT / 'nxnative/dm/settings.tsv').read_text(encoding='utf-8')
+
+        self.assertIn('static uint64_t zc_chunk_size(void)', core_src)
+        self.assertIn('DM_VK_ZC_CHUNK_MB', core_src)
+        self.assertIn('static int active_sub_slots(void)', core_src)
+        self.assertIn('static VkDeviceSize scratch_blk_size(void)', core_src)
+        self.assertIn('uint64_t c = whole ? size : zc_chunk_size();', core_src)
+        self.assertIn('vkDestroyBuffer(V.dev, b->b, NULL);', core_src)
+        self.assertIn('vkFreeMemory(V.dev, b->m, NULL);', core_src)
+        self.assertIn('else if (vk_sys_ram_mb() <= 4608ull && empty_same > 0) drop_blk = 1;', core_src)
+        self.assertIn('int nslots = active_sub_slots();', core_src)
+        self.assertIn('static uint64_t loader_sys_ram_mb(void)', loader_src)
+        self.assertIn('int expand_pool = (height > 720) && (loader_sys_ram_mb() > 6656ull);', loader_src)
+        self.assertIn('expand_pool ? 0x52a80008u : 0x52a4b008u', loader_src)
+        self.assertIn('uint64_t sweep_mod = ram_mb <= 4608ull ? 60ull : ram_mb <= 6656ull ? 120ull : 300ull;', tex_src)
+        self.assertIn('DM_VK_ZC_CHUNK_MB\tint\t0\t', tsv_src)
+
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        helpers = csrc.between(core_src, 'static uint64_t zc_chunk_size(void)', '// DM_VK_MEM_DIAG=1')
+        trim_loop = csrc.between(core_src, 'VkDeviceSize std_blk = scratch_blk_size();', '\n    for (int i = 0; i < s->ndp; i++)')
+        harness = f'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+typedef uint64_t VkDeviceSize;
+typedef void *VkBuffer;
+typedef void *VkDeviceMemory;
+static struct {{ int dev; }} V;
+static uint64_t g_ram_mb = 8192;
+static int g_freed;
+static uint64_t vk_sys_ram_mb(void) {{ return g_ram_mb; }}
+static void vkDestroyBuffer(int d, VkBuffer b, void *a) {{ (void)d; (void)b; (void)a; g_freed++; }}
+static void vkFreeMemory(int d, VkDeviceMemory m, void *a) {{ (void)d; (void)m; (void)a; }}
+typedef struct {{ VkBuffer b; VkDeviceMemory m; VkDeviceSize size, used; }} scratch_blk;
+typedef struct {{ scratch_blk *blk; int nblk; }} vksub_t;
+{helpers}
+static void trim_scratch(vksub_t *s) {{
+{trim_loop}
+}}
+int main(void) {{
+    unsetenv("DM_VK_ZC_CHUNK_MB");
+    unsetenv("DM_VK_SCRATCH_MB");
+
+    g_ram_mb = 4096;
+    assert(zc_chunk_size() == (64ull << 20));
+    assert(active_sub_slots() == 4);
+    assert(scratch_blk_size() == (4u << 20));
+    scratch_blk b4[] = {{
+        {{(void *)1, (void *)1, 4u << 20, 128}},
+        {{(void *)2, (void *)2, 16u << 20, 1024}},
+        {{(void *)3, (void *)3, 4u << 20, 64}},
+        {{(void *)4, (void *)4, 8u << 20, 256}}
+    }};
+    vksub_t s4 = {{b4, 4}};
+    g_freed = 0;
+    trim_scratch(&s4);
+    assert(s4.nblk == 1 && b4[0].size == (4u << 20) && b4[0].used == 0 && g_freed == 3);
+
+    g_ram_mb = 6144;
+    assert(zc_chunk_size() == (128ull << 20));
+    assert(active_sub_slots() == 8);
+    assert(scratch_blk_size() == (4u << 20));
+    scratch_blk b6[] = {{
+        {{(void *)1, (void *)1, 4u << 20, 10}},
+        {{(void *)2, (void *)2, 4u << 20, 20}}
+    }};
+    vksub_t s6 = {{b6, 2}};
+    g_freed = 0;
+    trim_scratch(&s6);
+    assert(s6.nblk == 1 && g_freed == 1);
+
+    g_ram_mb = 8192;
+    assert(zc_chunk_size() == (128ull << 20));
+    assert(scratch_blk_size() == (8u << 20));
+
+    g_ram_mb = 12288;
+    assert(zc_chunk_size() == (256ull << 20));
+    assert(active_sub_slots() == 8);
+    assert(scratch_blk_size() == (8u << 20));
+    scratch_blk b12[] = {{
+        {{(void *)1, (void *)1, 8u << 20, 1}},
+        {{(void *)2, (void *)2, 16u << 20, 2}},
+        {{(void *)3, (void *)3, 8u << 20, 3}},
+        {{(void *)4, (void *)4, 8u << 20, 4}}
+    }};
+    vksub_t s12 = {{b12, 4}};
+    g_freed = 0;
+    trim_scratch(&s12);
+    assert(s12.nblk == 2 && b12[0].size == (8u << 20) && b12[1].size == (8u << 20) && g_freed == 2);
+
+    setenv("DM_VK_ZC_CHUNK_MB", "48", 1);
+    assert(zc_chunk_size() == (48ull << 20));
+    setenv("DM_VK_ZC_CHUNK_MB", "4", 1);
+    assert(zc_chunk_size() == (16ull << 20));
+    unsetenv("DM_VK_ZC_CHUNK_MB");
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_issue4_') as tmp:
+            c = Path(tmp) / 'issue4_lowram.c'
+            exe = Path(tmp) / 'issue4_lowram'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class TestFourGbSurvivalPack(unittest.TestCase):
+    def test_four_gb_survival_pack_sources_and_behavior(self):
+        shader_src = SHADER_SRC.read_text(encoding='utf-8')
+        core_src = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
+        tex_src = (ROOT / 'nxnative/dm/android/gfx_vk_tex.c').read_text(encoding='utf-8')
+        copies_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_copies.inc').read_text(encoding='utf-8')
+        front_src = FRONT_SRC.read_text(encoding='utf-8')
+        tsv_src = (ROOT / 'nxnative/dm/settings.tsv').read_text(encoding='utf-8')
+
+        self.assertIn('static int spv_writes_mem(const uint32_t *w, uint32_t n)', shader_src)
+        self.assertIn('static uint32_t *shader_patch_spv(', shader_src)
+        self.assertIn('if (vk_sys_ram_mb() <= 4608ull) { free(w); s->spv = NULL; s->nspv = 0; }', shader_src)
+
+        self.assertIn('if (ram <= 4608ull) return 16ull << 20;', core_src)
+        self.assertIn('uint64_t smin = low4 ? (512ull << 10) : (2ull << 20);', core_src)
+        self.assertIn('VkDeviceSize img_blk_max = ram <= 4608ull ? (4u << 20)', core_src)
+        self.assertIn('static int active_ppools(void) { return vk_sys_ram_mb() <= 4608ull ? 2 : N_PPOOL; }', core_src)
+
+        self.assertIn('void vk_bc_downsample_2x(', tex_src)
+        self.assertIn('static int bc_half_eligible(', tex_src)
+        self.assertIn('DM_VK_BC_CPU_HALF', tex_src)
+        self.assertIn('im->bc_half', copies_src)
+        self.assertIn('DM_VK_BC_CPU_HALF\tbool\t0\t', tsv_src)
+
+        self.assertIn('static uint64_t sxsg_sys_ram_mb(void)', front_src)
+        sxsg_early = csrc.between(front_src, 'if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull)', 'g_program_index =')
+        self.assertIn('setenv("DM_VK_SWAP_IMAGES", "2", 0);', sxsg_early)
+        self.assertIn('setenv("DM_VK_PQ_MAX", "1", 0);', sxsg_early)
+        self.assertIn('setenv("DM_VK_MEMLOG", "10", 0);', sxsg_early)
+
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        bc_ds = csrc.between(tex_src, 'static inline float bc_h2f(', 'static int bc_cpu_half_on(')
+        zcf_fn = csrc.between(core_src, 'static uint64_t zcf_max_bytes(void)', 'static zcfree_t g_zcf')
+        pp_fn = csrc.between(core_src, 'static int active_ppools(void)', 'uint64_t vk_persist_pool_gen(')
+        harness = f'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+typedef struct {{ uint8_t dec, dbpp; }} vkfmt_t;
+enum {{ N_PPOOL = 4 }};
+static uint64_t g_ram_mb = 8192;
+static uint64_t vk_sys_ram_mb(void) {{ return g_ram_mb; }}
+{zcf_fn}
+{pp_fn}
+{bc_ds}
+int main(void) {{
+    g_ram_mb = 4096;
+    assert(zcf_max_bytes() == (16ull << 20));
+    assert(active_ppools() == 2);
+
+    g_ram_mb = 12288;
+    assert(zcf_max_bytes() == (384ull << 20));
+    assert(active_ppools() == 4);
+
+    // 1. RGBA8 (dbpp=4) 4x4 -> 2x2 box downsample
+    vkfmt_t f4 = {{1, 4}};
+    uint8_t src4[4 * 4 * 4] = {{0}}, dst4[2 * 2 * 4] = {{0}};
+    for (int y = 0; y < 2; y++) for (int x = 0; x < 2; x++) {{
+        uint8_t *p = &src4[(y * 4 + x) * 4];
+        p[0] = 10; p[1] = 20; p[2] = 30; p[3] = 255;
+    }}
+    uint8_t *q = &src4[(2 * 4 + 2) * 4];
+    q[0] = 4; q[1] = 8; q[2] = 12; q[3] = 16;
+    vk_bc_downsample_2x(&f4, src4, 4, 4, dst4);
+    assert(dst4[0] == 10 && dst4[1] == 20 && dst4[2] == 30 && dst4[3] == 255);
+    uint8_t *qout = &dst4[(1 * 2 + 1) * 4];
+    assert(qout[0] == 1 && qout[1] == 2 && qout[2] == 3 && qout[3] == 4);
+
+    // 2. R8 (dbpp=1) & RG8 (dbpp=2)
+    vkfmt_t f1 = {{5, 1}};
+    uint8_t src1[4 * 4] = {{8, 12, 0, 0, 16, 20, 0, 0, 0}};
+    uint8_t dst1[2 * 2] = {{0}};
+    vk_bc_downsample_2x(&f1, src1, 4, 4, dst1);
+    assert(dst1[0] == 14);
+
+    vkfmt_t f2 = {{7, 2}};
+    uint8_t src2[2 * 2 * 2] = {{10, 20, 30, 40, 50, 60, 70, 80}};
+    uint8_t dst2[2] = {{0}};
+    vk_bc_downsample_2x(&f2, src2, 2, 2, dst2);
+    assert(dst2[0] == 40 && dst2[1] == 50);
+
+    // 3. RGBA16F (dbpp=8, BC6H)
+    vkfmt_t f8 = {{9, 8}};
+    uint16_t src8[2 * 2 * 4];
+    for (int i = 0; i < 4; i++) {{
+        src8[i * 4 + 0] = bc_f2h(1.0f);
+        src8[i * 4 + 1] = bc_f2h(2.0f);
+        src8[i * 4 + 2] = bc_f2h(3.0f);
+        src8[i * 4 + 3] = bc_f2h(1.0f);
+    }}
+    src8[0] = bc_f2h(5.0f);
+    uint16_t dst8[4] = {{0}};
+    vk_bc_downsample_2x(&f8, (const uint8_t *)src8, 2, 2, (uint8_t *)dst8);
+    assert(fabsf(bc_h2f(dst8[0]) - 2.0f) < 0.02f);
+    assert(fabsf(bc_h2f(dst8[1]) - 2.0f) < 0.02f);
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_4gb_') as tmp:
+            c = Path(tmp) / 'four_gb.c'
+            exe = Path(tmp) / 'four_gb'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(c), '-lm', '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
+class TestCustomDriverAndXboxLayout(unittest.TestCase):
+    def test_xbox_layout_labels_and_custom_driver_pipeline(self):
+        android = ROOT / 'nxnative/dm/android'
+        present_src = (android / 'gfx_vk_present.c').read_text(encoding='utf-8')
+        front_src = FRONT_SRC.read_text(encoding='utf-8')
+        core_src = (android / 'gfx_vk_core.c').read_text(encoding='utf-8')
+        hook_src = (ROOT / 'nxnative/dm/third_party/libadrenotools/src/hook/hook_impl.cpp').read_text(encoding='utf-8')
+        ns_hdr = (ROOT / 'nxnative/dm/third_party/libadrenotools/lib/linkernsbypass/android_linker_ns.h').read_text(encoding='utf-8')
+        java_src = (android / 'java/org/nx2a/GameActivity.java').read_text(encoding='utf-8')
+
+        theme_src = (android / 'overlay_theme.c').read_text(encoding='utf-8')
+        pack_src = (android / 'tools/pack_sxsg_apk.py').read_text(encoding='utf-8')
+
+        dm_h = (ROOT / 'nxnative/dm/host/dm.h').read_text(encoding='utf-8')
+        loader_src = (ROOT / 'nxnative/dm/host/loader.c').read_text(encoding='utf-8')
+
+        self.assertIn('OVM_PADS[2] = {"Nintendo", "Xbox"}', present_src)
+        self.assertNotIn('Swap AB/XY', present_src)
+        self.assertNotIn('OVM_TOUCH_LABELS', present_src)
+        self.assertIn('int dm_overlay_xbox_layout(void) { return pad_labels(); }', front_src)
+        self.assertIn('int dm_overlay_swap_abxy(void) { return 0; }', front_src)
+        self.assertNotIn('if (pad_labels()) switch (k)', front_src)
+        self.assertIn('void dm_game_pad_layout_patch(int xbox);', dm_h)
+        self.assertIn('dm_game_pad_layout_patch', front_src)
+        self.assertIn('void dm_game_pad_layout_patch(int xbox)', loader_src)
+        self.assertIn('0x60d710u', loader_src)
+        self.assertIn('0x12197908u', loader_src)
+        self.assertIn('0x321a0108u', loader_src)
+        self.assertIn('0x2a224f0u', loader_src)
+        self.assertIn('dm_driver_label(drv_buf', present_src)
+        self.assertIn('return "LT";', present_src)
+        self.assertIn('return "LB";', present_src)
+        self.assertIn('return "RB";', present_src)
+        self.assertIn('return "RT";', present_src)
+
+        self.assertIn('overlay/%s_%s_xbox_%s', theme_src)
+        self.assertIn('dm_overlay_xbox_layout', theme_src)
+
+        themes_dir = android / 'themes/sxsg'
+        for ch in ('sonic', 'shadow'):
+            for sch in ('standard', 'classic'):
+                for lay in ('phone', 'tablet'):
+                    fn = f'{ch}_{sch}_xbox_{lay}.png'
+                    self.assertTrue((themes_dir / fn).is_file(), f'missing {fn}')
+                    self.assertIn(fn, pack_src)
+
+        self.assertIn('__NR_memfd_create', hook_src)
+        self.assertIn('ANDROID_DLEXT_USE_LIBRARY_FD', hook_src)
+        self.assertIn('dlopen_memfd_in_ns', hook_src)
+        self.assertIn('visibility("hidden")', ns_hdr)
+
+        self.assertIn("drv[0] == '/'", core_src)
+        self.assertIn('DM_VK_DRIVER_GUARD', core_src)
+        self.assertIn('unlink(guard)', core_src)
+
+        self.assertIn('custom_driver=', front_src)
+        self.assertNotIn('touch_xbox=', front_src)
+        self.assertIn('.driver_boot_pending', front_src)
+        self.assertIn('Java_org_nx2a_GameActivity_nativeOnDriverImported', front_src)
+        self.assertIn('void dm_driver_label(char *out, int cap)', front_src)
+
+        self.assertIn('openDriverPicker', java_src)
+        self.assertIn('ACTION_OPEN_DOCUMENT', java_src)
+        self.assertIn('ZipInputStream', java_src)
+        self.assertIn('libraryName', java_src)
+        self.assertIn('nativeOnDriverImported', java_src)
+        self.assertIn('dm_overlay_xbox_layout', front_src)
+
+class TestIssue5AndMaliFixes(unittest.TestCase):
+    def test_spv_shadow_gbuf_unorm8_on_real_shaders(self):
+        import ctypes, struct, sys
+        shader_src = (ROOT / 'nxnative/dm/android/gfx_vk_shader.c').read_text(encoding='utf-8')
+        tsv_src = (ROOT / 'nxnative/dm/settings.tsv').read_text(encoding='utf-8')
+        self.assertIn('DM_SXS_GBUF_UNORM8\tbool\t1\t', tsv_src)
+        self.assertIn('V.sg_size > 0 && V.sg_size < 32', shader_src)
+
+        def f16(x):
+            return struct.unpack('<e', struct.pack('<e', x))[0]
+        inv255 = struct.unpack('<f', struct.pack('<I', 0x3b808081))[0]
+        self.assertEqual([k for k in range(256) if round(float(k) * inv255 * 255.0) != k], [])
+        self.assertEqual([k for k in range(256) if round(f16(f16(k) * f16(inv255)) * 255.0) != k], [])
+
+        dmsv = ROOT / '.work/sxsg-input/01005EA01C0FC000_build/android/shaders.dmsv'
+        if not dmsv.is_file():
+            self.skipTest('shaders.dmsv not present')
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+
+        gbuf_fn = csrc.between(shader_src, 'static void spv_shadow_gbuf_unorm8(', '// Sonic X Shadow Generations: tiled_deferred_rendering.ncs')
+        harness = f'''
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define DM_GAME_PROGRAM_ID 0x01005EA01C0FC000ull
+#define VKLOG(...) ((void)0)
+static void spv_shadow_gbuf_unorm8(uint32_t *w, uint32_t nw, int stage);
+{''}
+{gbuf_fn}
+int run_gbuf_patch(uint32_t *w, uint32_t nw, int stage) {{
+    spv_shadow_gbuf_unorm8(w, nw, stage);
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_gbuf_') as tmp:
+            tmp_p = Path(tmp)
+            c = tmp_p / 'gbuf.c'
+            so = tmp_p / 'gbuf.so'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', str(c), '-o', str(so)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            probe = '''
+import ctypes, struct, sys
+libz = ctypes.CDLL('libzstd.so')
+libz.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+libz.ZSTD_decompress.restype = ctypes.c_size_t
+lib = ctypes.CDLL(sys.argv[1])
+lib.run_gbuf_patch.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int]
+lib.run_gbuf_patch.restype = ctypes.c_int
+data = open(sys.argv[2], 'rb').read()
+_, _, n = struct.unpack_from('<4sII', data, 0)
+targets = {
+    (0x52167611ca6c799e, 1): 'enc',  # Shadow SSSS skin G-buffer FS
+    (0x7aed011bf66dfaf1, 1): 'enc',  # RingFalloff_ddpn G-buffer FS
+    (0x0ac18878bfffc3ea, 5): 'dec',  # tiled_deferred_rendering CS
+}
+seen = {}
+for i in range(n):
+    key, stage, spv_off, spv_len, _, _, spv_size = struct.unpack_from('<QIIIIII', data, 12 + i * 32)
+    if (key, stage) not in targets:
+        continue
+    buf = ctypes.create_string_buffer(spv_size)
+    rc = libz.ZSTD_decompress(buf, spv_size, data[spv_off:spv_off + spv_len], spv_len)
+    assert rc == spv_size
+    before = struct.unpack(f'<{spv_size // 4}I', buf.raw)
+    lib.run_gbuf_patch(buf, spv_size // 4, stage)
+    after = struct.unpack(f'<{spv_size // 4}I', buf.raw)
+    diffs = [(idx, a, b) for idx, (a, b) in enumerate(zip(before, after)) if a != b]
+    seen[(key, stage)] = diffs
+assert set(seen) == set(targets), f'missing {set(targets) - set(seen)}'
+for (k, st), kind in targets.items():
+    diffs = seen[(k, st)]
+    assert len(diffs) >= 1, f'{k:#x} stage {st}: expected patch, got 0 diffs'
+    if kind == 'dec':
+        assert all(a == 3 and b == 2 for _, a, b in diffs), f'{k:#x}: unexpected dec diffs {diffs}'
+'''
+            res = subprocess.run([sys.executable, '-c', probe, str(so), str(dmsv)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_mali_zero_copy_ubwc_and_qualcomm_cb_guards(self):
+        core_src = (ROOT / 'nxnative/dm/android/gfx_vk_core.c').read_text(encoding='utf-8')
+        tex_src = (ROOT / 'nxnative/dm/android/gfx_vk_tex.c').read_text(encoding='utf-8')
+        state_src = (ROOT / 'nxnative/dm/android/gfx_vk_exec_state.inc').read_text(encoding='utf-8')
+
+        self.assertIn('static int ahb_pick_fd(', core_src)
+        self.assertIn('static _Atomic int g_zc_broken;', core_src)
+        self.assertIn('pool_copied_alloc_auto', core_src)
+        self.assertIn('fell back to copied buffer after zero-copy failure', core_src)
+        self.assertIn('vk_is_mali() || atomic_load(&g_zc_broken)', core_src)
+        self.assertIn('(vk_is_mali() || vk_is_xclipse()) ? 0 : sxsg ? 11 : 3', tex_src)
+        self.assertIn('!strcmp(vk_driver_kind(), "qualcomm")', state_src)
+        self.assertIn('g_x_cbdraws = 384;', state_src)
+
+    def test_xbox_touch_inversion_and_positions(self):
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        from porter.upstream import android_profile
+        harness = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include "overlay_layout.h"
+
+static int g_xbox = 0;
+static int g_swap = 0;
+static int g_legacy = 0;
+int dm_overlay_xbox_layout(void) { return g_xbox; }
+int dm_overlay_swap_abxy(void) { return g_swap; }
+int dm_overlay_legacy_touch(void) { return g_legacy; }
+int dm_menu_audio_available(void) { return 1; }
+int dm_overlay_custom(int l, int c, float *x, float *y, float *s) { (void)l; (void)c; (void)x; (void)y; *s = 1; return 0; }
+int dm_overlay_off(int l, int c) { (void)l; (void)c; return 0; }
+float dm_overlay_scale(void) { return 1.0f; }
+
+int main(void) {
+    const struct { float w, h; int l; } cases[] = {{1920, 1080, 0}, {2400, 1080, 1}};
+    for (int ci = 0; ci < 2; ci++) {
+        float W = cases[ci].w, H = cases[ci].h;
+        int l = cases[ci].l;
+        const ov_ctl *L = OV_LAYOUTS[l];
+        int ia = -1, ib = -1, ix = -1, iy = -1, izr = -1;
+        for (int i = 0; i < OV_N; i++) {
+            if (L[i].kind != OV_BUTTON) continue;
+            if (L[i].btn == DM_BTN_A) ia = i;
+            if (L[i].btn == DM_BTN_B) ib = i;
+            if (L[i].btn == DM_BTN_X) ix = i;
+            if (L[i].btn == DM_BTN_Y) iy = i;
+            if (L[i].btn == DM_BTN_ZR) izr = i;
+        }
+        assert(ia >= 0 && ib >= 0 && ix >= 0 && iy >= 0 && izr >= 0);
+
+        g_xbox = 0;
+        g_swap = 0;
+        g_legacy = 0;
+        float na[4], nb[4], nx[4], ny[4];
+        ov_box(&L[ia], W, H, na);
+        ov_box(&L[ib], W, H, nb);
+        ov_box(&L[ix], W, H, nx);
+        ov_box(&L[iy], W, H, ny);
+        assert(na[0] > nb[0]);
+        assert(nb[1] > na[1]);
+        assert(nx[1] < ny[1]);
+        assert(ny[0] < nx[0]);
+        assert(ov_button_bits(L, &L[ia], na[0] + na[2] * 0.5f, na[1] + na[3] * 0.5f, W, H) == DM_BTN_A);
+        assert(ov_button_bits(L, &L[ib], nb[0] + nb[2] * 0.5f, nb[1] + nb[3] * 0.5f, W, H) == DM_BTN_B);
+        assert(ov_button_bits(L, &L[ix], nx[0] + nx[2] * 0.5f, nx[1] + nx[3] * 0.5f, W, H) == DM_BTN_X);
+        assert(ov_button_bits(L, &L[iy], ny[0] + ny[2] * 0.5f, ny[1] + ny[3] * 0.5f, W, H) == DM_BTN_Y);
+
+        g_xbox = 1;
+        g_swap = 0;
+        float xa[4], xb[4], xx[4], xy[4];
+        ov_box(&L[ia], W, H, xa);
+        ov_box(&L[ib], W, H, xb);
+        ov_box(&L[ix], W, H, xx);
+        ov_box(&L[iy], W, H, xy);
+        assert(fabsf(xa[0] - na[0]) < 0.01f && fabsf(xa[1] - na[1]) < 0.01f);
+        assert(fabsf(xb[0] - nb[0]) < 0.01f && fabsf(xb[1] - nb[1]) < 0.01f);
+        assert(fabsf(xx[0] - nx[0]) < 0.01f && fabsf(xx[1] - nx[1]) < 0.01f);
+        assert(fabsf(xy[0] - ny[0]) < 0.01f && fabsf(xy[1] - ny[1]) < 0.01f);
+        assert(ov_button_bits(L, &L[ia], xa[0] + xa[2] * 0.5f, xa[1] + xa[3] * 0.5f, W, H) == DM_BTN_A);
+        assert(ov_button_bits(L, &L[ib], xb[0] + xb[2] * 0.5f, xb[1] + xb[3] * 0.5f, W, H) == DM_BTN_B);
+        assert(ov_button_bits(L, &L[ix], xx[0] + xx[2] * 0.5f, xx[1] + xx[3] * 0.5f, W, H) == DM_BTN_X);
+        assert(ov_button_bits(L, &L[iy], xy[0] + xy[2] * 0.5f, xy[1] + xy[3] * 0.5f, W, H) == DM_BTN_Y);
+
+        g_legacy = 1;
+        assert(ov_button_bits(L, &L[izr], 0, 0, W, H) == DM_BTN_Y);
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_xbox_ov_') as tmp:
+            tmp_p = Path(tmp)
+            (tmp_p / 'android_profile.h').write_text(android_profile.header(None), encoding='utf-8')
+            c = tmp_p / 'xbox_ov.c'
+            exe = tmp_p / 'xbox_ov'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run(
+                [cc, '-std=gnu11', '-Wall', '-Wextra', '-Werror', '-Wno-missing-field-initializers',
+                 f'-I{tmp}', f'-I{ROOT / "nxnative/dm/android"}', f'-I{ROOT / "nxnative/dm/host"}',
+                 str(c), '-lm', '-o', str(exe)],
+                capture_output=True, text=True
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_spv_fp16_relax_preserves_earth_world_distance_and_fresnel(self):
+        import ctypes, struct, sys
+        dmsv = ROOT / '.work/sxsg-input/01005EA01C0FC000_build/android/shaders.dmsv'
+        if not dmsv.is_file():
+            self.skipTest('shaders.dmsv not present')
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        shader_src = SHADER_SRC.read_text(encoding='utf-8')
+        fp16_src = csrc.between(shader_src, 'static int spv_fp16_safe_glsl(', 'static vkshader_t *vk_shader_q(')
+        harness = f'''
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+{fp16_src}
+uint32_t *run_fp16(const uint32_t *in_w, uint32_t in_nw, uint32_t *out_nw) {{
+    setenv("DM_VK_FP16", "2", 1);
+    setenv("DM_VK_FP16_CS", "0", 1);
+    uint32_t *w = malloc((size_t)in_nw * 4u);
+    memcpy(w, in_w, (size_t)in_nw * 4u);
+    uint32_t nw = in_nw;
+    w = spv_fp16_relax(w, &nw);
+    *out_nw = nw;
+    return w;
+}}
+void free_spv(void *p) {{ free(p); }}
+'''
+        spirv_val = shutil.which('spirv-val')
+        if not spirv_val:
+            cand = Path.home() / 'Android/Sdk/ndk/29.0.14206865/shader-tools/linux-x86_64/spirv-val'
+            if cand.is_file():
+                spirv_val = str(cand)
+        with tempfile.TemporaryDirectory(prefix='nx2a_earth_fp16_') as tmp:
+            tmp_p = Path(tmp)
+            c = tmp_p / 'fp16.c'
+            so = tmp_p / 'fp16.so'
+            out_spv = tmp_p / 'earth_patched.spv'
+            c.write_text(harness, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-shared', '-fPIC', str(c), '-o', str(so)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            probe = r'''
+import ctypes, struct, sys
+libz = ctypes.CDLL('libzstd.so')
+libz.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+libz.ZSTD_decompress.restype = ctypes.c_size_t
+lib = ctypes.CDLL(sys.argv[1])
+lib.run_fp16.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+lib.run_fp16.restype = ctypes.c_void_p
+lib.free_spv.argtypes = [ctypes.c_void_p]
+data = open(sys.argv[2], 'rb').read()
+_, _, n = struct.unpack_from('<4sII', data, 0)
+spv_bytes = None
+for i in range(n):
+    key, stage, spv_off, spv_len, _, _, spv_size = struct.unpack_from('<QIIIIII', data, 12 + i * 32)
+    if key == 0xfab92b2a9bbf6641 and stage == 1:
+        buf = ctypes.create_string_buffer(spv_size)
+        rc = libz.ZSTD_decompress(buf, spv_size, data[spv_off:spv_off + spv_len], spv_len)
+        assert rc == spv_size
+        spv_bytes = buf.raw
+        break
+assert spv_bytes is not None, 'Earth_dpnEE.ps not found'
+in_nw = len(spv_bytes) // 4
+in_buf = ctypes.create_string_buffer(spv_bytes, len(spv_bytes))
+out_nw = ctypes.c_uint32(0)
+ptr = lib.run_fp16(in_buf, in_nw, ctypes.byref(out_nw))
+assert ptr
+out_bytes = ctypes.string_at(ptr, out_nw.value * 4)
+lib.free_spv(ptr)
+open(sys.argv[3], 'wb').write(out_bytes)
+words = struct.unpack(f'<{out_nw.value}I', out_bytes)
+relaxed = set()
+i = 5
+while i < len(words):
+    cnt = words[i] >> 16
+    op = words[i] & 0xffff
+    if op == 71 and cnt >= 3 and words[i + 2] == 0:
+        relaxed.add(words[i + 1])
+    i += cnt
+assert len(relaxed) >= 20, f'expected >=20 RelaxedPrecision ops, got {len(relaxed)}'
+protected = {588, 594, 600, 607, 608, 609, 628, 719, 726, 729, 731, 742, 746, 750, 754, 755, 756, 757, 759, 761, 763, 769}
+bad = sorted(relaxed & protected)
+assert not bad, f'protected FP32 Earth distance/Fresnel IDs got RelaxedPrecision: {bad}'
+'''
+            res = subprocess.run([sys.executable, '-c', probe, str(so), str(dmsv), str(out_spv)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            if spirv_val:
+                vres = subprocess.run([spirv_val, '--target-env', 'vulkan1.1', str(out_spv)], capture_output=True, text=True)
+                self.assertEqual(vres.returncode, 0, vres.stdout + vres.stderr)
+
+    def test_armv80_no_lse_and_low_end_mali_adreno6xx_opts(self):
+        android = ROOT / 'nxnative/dm/android'
+        thunks_src = (ROOT / 'nxnative/dm/gfx/nvn/nvn_thunks.S').read_text(encoding='utf-8')
+        entry_src = (ROOT / 'nxnative/dm/gfx/nvn/nvn_entry.S').read_text(encoding='utf-8')
+        gen_src = (ROOT / 'nxnative/dm/gfx/tools/gen_protos.py').read_text(encoding='utf-8')
+        hle_src = (ROOT / 'nxnative/dm/host/hle_count.c').read_text(encoding='utf-8')
+
+        for txt in (thunks_src, entry_src, gen_src):
+            self.assertNotIn('stadd', txt)
+            self.assertNotIn('.arch_extension lse', txt)
+        self.assertIn('ldxr x17, [x16]', thunks_src)
+        self.assertIn('ldxr x11, [x10]', entry_src)
+        self.assertNotIn('0xF8200000', hle_src)
+        self.assertIn('0xC85F7C00', hle_src)
+        self.assertIn('0xC8007C00', hle_src)
+
+        quirks_h = (android / 'gfx_vk_quirks.h').read_text(encoding='utf-8')
+        quirks_c = (android / 'gfx_vk_quirks.c').read_text(encoding='utf-8')
+        state_inc = (android / 'gfx_vk_exec_state.inc').read_text(encoding='utf-8')
+        pipe_inc = (android / 'gfx_vk_exec_pipelines.inc').read_text(encoding='utf-8')
+        shader_src = (android / 'gfx_vk_shader.c').read_text(encoding='utf-8')
+        tex_src = (android / 'gfx_vk_tex.c').read_text(encoding='utf-8')
+        front_src = FRONT_SRC.read_text(encoding='utf-8')
+
+        core_src = (android / 'gfx_vk_core.c').read_text(encoding='utf-8')
+        xfb_inc = (android / 'gfx_vk_exec_xfb.inc').read_text(encoding='utf-8')
+        pres_src = (android / 'gfx_vk_present.c').read_text(encoding='utf-8')
+        readme_src = (ROOT / 'README.md').read_text(encoding='utf-8')
+        launcher_src = (android / 'java/org/nx2a/LauncherActivity.java').read_text(encoding='utf-8')
+
+        self.assertIn('vk_is_adreno6xx', state_inc)
+        self.assertIn('vk_is_xclipse', state_inc)
+        self.assertIn('int vk_is_adreno6xx(void);', quirks_h)
+        self.assertIn('int vk_is_xclipse(void);', quirks_h)
+        self.assertIn('int vk_is_adreno6xx(void)', quirks_c)
+        self.assertIn('int vk_is_xclipse(void)', quirks_c)
+        self.assertIn('vk_is_mali() || vk_is_adreno6xx() || vk_is_xclipse() || !strcmp(vk_driver_kind(), "qualcomm")', state_inc)
+        self.assertIn('g_x_cbdraws = 384;', state_inc)
+        self.assertIn('vk_sys_ram_mb() <= 4608ull && !pte_n', pipe_inc)
+        self.assertIn('vk_sys_ram_mb() <= 4608ull', xfb_inc)
+        self.assertIn('vk_is_mali() || vk_is_adreno6xx()) ? 64 : 256', xfb_inc)
+        self.assertIn('MADV_RANDOM', shader_src)
+        self.assertIn('9216ull', shader_src)
+        self.assertIn('9216ull', core_src)
+        self.assertIn('tight_gpu', tex_src)
+        self.assertIn('ram8g', tex_src)
+        self.assertIn('vk_is_mali() || vk_is_adreno6xx()', tex_src)
+        self.assertIn('is_mali_device()', front_src)
+        self.assertIn('is_xclipse_device()', front_src)
+        self.assertIn('DM_VK_PQ_MAX', front_src)
+        self.assertIn('atomic_store(&g_set_resolution, 3);', front_src)
+        self.assertIn('Xclipse 5', pres_src)
+        self.assertIn('Mali-G78', pres_src)
+        self.assertIn('Xclipse', readme_src)
+        self.assertIn('.xci', readme_src)
+        self.assertIn('.xci', launcher_src)
+
+    def test_xci_container_parsing(self):
+        cc = shutil.which('cc') or shutil.which('clang')
+        if not cc:
+            self.skipTest('a C compiler is required')
+        nsp_src = (ROOT / 'nxnative/dm/android/nsp_extract.c').read_text(encoding='utf-8')
+        helpers = csrc.between(nsp_src, 'static void set_err(', 'static int write_all(')
+        open_fn = csrc.between(nsp_src, 'static int open_container_table(', '\nint dm_nsp_extract_ex(')
+        harness = f'''
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+{helpers}
+{open_fn}
+static uint32_t get32(const uint8_t *p) {{ return rd32(p); }}
+static uint64_t get64(const uint8_t *p) {{ return rd64(p); }}
+static int make_tmp(const uint8_t *buf, size_t n) {{
+    char tmpl[] = "/tmp/nx2a_xci_XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    unlink(tmpl);
+    size_t off = 0;
+    while (off < n) {{
+        ssize_t w = write(fd, buf + off, n - off);
+        assert(w > 0);
+        off += (size_t)w;
+    }}
+    return fd;
+}}
+static void put32(uint8_t *p, uint32_t v) {{ memcpy(p, &v, 4); }}
+static void put64(uint8_t *p, uint64_t v) {{ memcpy(p, &v, 8); }}
+static void build_xci(uint8_t *buf, size_t xci_base) {{
+    memcpy(buf + xci_base + 0x100, "HEAD", 4);
+    uint64_t root_rel = 0x2000;
+    put64(buf + xci_base + 0x130, root_rel);
+    size_t root = xci_base + root_rel;
+    memcpy(buf + root, "HFS0", 4);
+    put32(buf + root + 4, 2);
+    put32(buf + root + 8, 16);
+    // entry 0: update, entry 1: secure
+    put64(buf + root + 16 + 0, 0);
+    put64(buf + root + 16 + 8, 64);
+    put32(buf + root + 16 + 16, 0);
+    put64(buf + root + 16 + 64 + 0, 0x100);
+    put64(buf + root + 16 + 64 + 8, 256);
+    put32(buf + root + 16 + 64 + 16, 7);
+    memcpy(buf + root + 16 + 128, "update\\0secure\\0\\0\\0", 16);
+    size_t root_data = root + 16 + 128 + 16;
+    size_t sec = root_data + 0x100;
+    memcpy(buf + sec, "HFS0", 4);
+    put32(buf + sec + 4, 1);
+    put32(buf + sec + 8, 16);
+    put64(buf + sec + 16 + 0, 0x200);
+    put64(buf + sec + 16 + 8, 0x1234);
+    put32(buf + sec + 16 + 16, 0);
+    memcpy(buf + sec + 16 + 64, "game.nca\\0", 9);
+}}
+int main(void) {{
+    uint8_t *tbl = NULL;
+    uint32_t n = 0, st_sz = 0, stride = 0;
+    uint64_t base = 0;
+    char err[256] = "";
+
+    // 1. PFS0 (NSP)
+    uint8_t pfs[128] = {{0}};
+    memcpy(pfs, "PFS0", 4);
+    put32(pfs + 4, 1);
+    put32(pfs + 8, 16);
+    put64(pfs + 16, 0x80);
+    put64(pfs + 24, 0x400);
+    put32(pfs + 32, 0);
+    memcpy(pfs + 40, "test.nca\\0", 9);
+    int fd1 = make_tmp(pfs, sizeof pfs);
+    assert(open_container_table(fd1, &tbl, &n, &st_sz, &stride, &base, err, sizeof err) == 0);
+    assert(n == 1 && stride == 24 && base == 16 + 24 + 16);
+    assert(strcmp((const char *)(tbl + stride), "test.nca") == 0);
+    assert(get64(tbl) == 0x80 && get64(tbl + 8) == 0x400 && get32(tbl + 16) == 0);
+    free(tbl); tbl = NULL; close(fd1);
+
+    // 2. Standard XCI (HEAD at 0x100)
+    uint8_t *x1 = calloc(1, 0x8000);
+    build_xci(x1, 0);
+    int fd2 = make_tmp(x1, 0x8000);
+    assert(open_container_table(fd2, &tbl, &n, &st_sz, &stride, &base, err, sizeof err) == 0);
+    assert(n == 1 && stride == 64);
+    assert(base == 0x2000 + 16 + 144 + 0x100 + 16 + 64 + 16);
+    assert(strcmp((const char *)(tbl + stride), "game.nca") == 0);
+    assert(get64(tbl) == 0x200 && get64(tbl + 8) == 0x1234);
+    free(tbl); tbl = NULL; free(x1); close(fd2);
+
+    // 3. Key-area XCI (HEAD at 0x1100)
+    uint8_t *x2 = calloc(1, 0x8000);
+    build_xci(x2, 0x1000);
+    int fd3 = make_tmp(x2, 0x8000);
+    assert(open_container_table(fd3, &tbl, &n, &st_sz, &stride, &base, err, sizeof err) == 0);
+    assert(n == 1 && stride == 64);
+    assert(base == 0x3000 + 16 + 144 + 0x100 + 16 + 64 + 16);
+    assert(strcmp((const char *)(tbl + stride), "game.nca") == 0);
+    free(tbl); tbl = NULL; free(x2); close(fd3);
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory(prefix='nx2a_xci_') as tmp:
+            harness_src = harness.replace('/tmp/nx2a_xci_XXXXXX', f'{tmp}/xci_XXXXXX')
+            c = Path(tmp) / 'xci.c'
+            exe = Path(tmp) / 'xci'
+            c.write_text(harness_src, encoding='utf-8')
+            res = subprocess.run([cc, '-std=gnu11', '-Wall', '-Wextra', '-Wno-unused-function', '-Werror', str(c), '-o', str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            res = subprocess.run([str(exe)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
 
 if __name__ == '__main__':

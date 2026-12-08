@@ -236,7 +236,7 @@ static int cas_gpu_allow_easu(uint32_t vendor_id, uint32_t device_id, const char
     }
     if (vendor_id == 0x13b5u || (name && strstr(name, "Mali-"))) {
         if (name) {
-            static const char *const slow_mali[] = {"Mali-T", "Mali-G5", "Mali-G6", "Mali-G76", "Mali-G77"};
+            static const char *const slow_mali[] = {"Mali-T", "Mali-G5", "Mali-G6", "Mali-G76", "Mali-G77", "Mali-G78", "Mali-G610"};
             for (size_t i = 0; i < sizeof slow_mali / sizeof slow_mali[0]; i++)
                 if (strstr(name, slow_mali[i])) return 0;
             static const char *const mali_g7x[] = {"Mali-G71", "Mali-G72"};
@@ -245,6 +245,10 @@ static int cas_gpu_allow_easu(uint32_t vendor_id, uint32_t device_id, const char
                 if (m && (m[8] < '0' || m[8] > '9')) return 0;
             }
         }
+        return 1;
+    }
+    if (vendor_id == 0x144du || (name && strstr(name, "Xclipse"))) {
+        if (name && strstr(name, "Xclipse 5")) return 0;
         return 1;
     }
     if (vendor_id == 0x1010u) return 0;
@@ -568,10 +572,11 @@ static const char *const OVM_BUTTONS[OVM_N] = {[OVM_EDIT] = "Edit", [OVM_EXPORT]
 static const char *const OVM_RESOLUTIONS[6] = {"1080p", "720p", "540p", "480p", "360p", "900p"};
 static const char *const OVM_SCALES[3] = {"0.50x", "0.75x", "1.00x"};
 static const char *const OVM_DRIVERS[2] = {"System", "Turnip"};
-static const char *const OVM_PADS[2] = {"Position", "Label"};   // a controller's face buttons (front_android.c pad_labels)
+static const char *const OVM_PADS[2] = {"Nintendo", "Xbox"};   // a controller's face buttons (front_android.c pad_labels)
 static const char *const OVM_SCHEMES[3] = {"Auto", "Standard", "Classic"};
 static const char *const OVM_FSR_MODES[3] = {"Off", "Low", "High"};
 static const char *const OVM_QUALITIES[3] = {"Low", "Medium", "High"};
+__attribute__((weak)) void dm_driver_label(char *out, int cap) { if (cap > 0) out[0] = 0; }
 static void ov_menu_panel(const ov_canvas *cv, int st) {
     float p[4] = {0, 0, (float)cv->w, (float)cv->h}, r[4]; ov_menu_rowrect(p, 0, r);
     float rh = r[3], rw = r[2], gap = rh * 0.30f, sh = rh * 0.34f, sw = sh * 1.85f;
@@ -580,7 +585,7 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
     for (; is > 1; is--) {   // the widest row: its label, a gap and its control
         float need = 0;
         for (int i = 0; i < OVM_RESUME; i++) {
-            float lw = cv_text_w(OVM_LABELS[i], is), cw = i == OVM_TARGET ? cv_text_w("120 FPS", is) + 2 * sh : i == OVM_DRIVER ? cv_text_w("System only", is) + 2 * sh : i == OVM_SCHEME ? cv_text_w("Standard", is) + 2 * sh : i == OVM_QUALITY ? cv_text_w("Medium", is) + 2 * sh : i == OVM_FSR ? cv_text_w("High", is) + 2 * sh : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh : i == OVM_PAD ? 2 * (cv_text_w(OVM_PADS[0], is) + sh) : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh : sw + gap + cv_text_w("OFF", is);
+            float lw = cv_text_w(OVM_LABELS[i], is), cw = i == OVM_TARGET ? cv_text_w("120 FPS", is) + 2 * sh : i == OVM_DRIVER ? cv_text_w("System only", is) + 2 * sh : i == OVM_SCHEME ? cv_text_w("Standard", is) + 2 * sh : i == OVM_QUALITY ? cv_text_w("Medium", is) + 2 * sh : i == OVM_FSR ? cv_text_w("High", is) + 2 * sh : i == OVM_MODE ? cv_text_w(OVM_RESOLUTIONS[0], is) + 2 * sh : i == OVM_SCALE ? cv_text_w(OVM_SCALES[0], is) + 2 * sh : i == OVM_PAD ? cv_text_w(OVM_PADS[0], is) + 2 * sh : OVM_BUTTONS[i] ? cv_text_w(OVM_BUTTONS[i], is) + 2 * sh : sw + gap + cv_text_w("OFF", is);
             need = fmaxf(need, i == OVM_OPACITY ? fmaxf(lw / 0.38f, cv_text_w("80%", is) / 0.14f) : lw + gap + cw + rh * 0.3f);
         }
         if (need <= rw && cv_text_w("Graphics", is) < rw / OVM_TABS - sh) break;
@@ -625,8 +630,11 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             cv_button_s(cv, b, val, 0, 0, is);
         } else if (it == OVM_DRIVER) {
             int drv = (st >> 22) & 1, allowed = (st >> 27) & 1;
-            const char *val = drv && allowed ? OVM_DRIVERS[1] : allowed ? OVM_DRIVERS[0] : "System only";
-            float bw = cv_text_w(val, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            char drv_buf[80] = "";
+            dm_driver_label(drv_buf, (int)sizeof drv_buf);
+            const char *val = drv_buf[0] ? drv_buf : drv && allowed ? OVM_DRIVERS[1] : allowed ? OVM_DRIVERS[0] : "System only";
+            float max_bw = rw - cv_text_w(OVM_LABELS[OVM_DRIVER], is) - gap - rh * 0.3f;
+            float bw = fminf(cv_text_w(val, is) + 2 * sh, max_bw), b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
             cv_button_s(cv, b, val, 0, 0, is);
         } else if (it == OVM_TARGET) {
             const char *value = OVM_TARGET_VALUES[ov_menu_state_fps(st)];
@@ -652,12 +660,11 @@ static void ov_menu_panel(const ov_canvas *cv, int st) {
             cv_button_s(cv, b, val, 0, 0, is);
         } else if (OVM_BUTTONS[it]) {   // a button
             float bw = cv_text_w(OVM_BUTTONS[it], is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f}; cv_button_s(cv, b, OVM_BUTTONS[it], 0, 0, is);
-        } else if (it == OVM_PAD) {   // face-button labels: by position | by label
-            const char *const *seg = OVM_PADS; int cur = st >> 28 & 1;
-            float hh = rh * 0.74f, segw = fmaxf(cv_text_w(seg[0], is), cv_text_w(seg[1], is)) + sh, x0 = x1 - 2 * segw;
-            cv_rrect(cv, x0, cy - hh / 2, x1, cy + hh / 2, hh / 2, C_OFF);
-            cv_rrect(cv, x0 + cur * segw, cy - hh / 2, x0 + (cur + 1) * segw, cy + hh / 2, hh / 2, C_ACCENT);
-            for (int k = 0; k < 2; k++) cv_text(cv, x0 + k * segw + (segw - cv_text_w(seg[k], is)) / 2, cy, seg[k], is, k == cur ? C_WHITE : C_DIM);
+        } else if (it == OVM_PAD) {   // face buttons: Nintendo | Xbox
+            int cur = (st >> 28) & 1;
+            const char *value = OVM_PADS[cur];
+            float bw = cv_text_w(value, is) + 2 * sh, b[4] = {x1 - bw, cy - rh * 0.36f, bw, rh * 0.72f};
+            cv_button_s(cv, b, value, 0, 0, is);
         } else {   // a switch
             int on = st >> (it == OVM_OVERLAY ? 0 : it == OVM_RUMBLE ? 1 : it == OVM_DIAGNOSTICS ? OVM_DIAGNOSTICS_BIT : 3) & 1; float sx0 = x1 - sw;
             cv_rrect(cv, sx0, cy - sh / 2, x1, cy + sh / 2, sh / 2, on ? C_ACCENT : C_OFF);
@@ -752,6 +759,18 @@ JNIEXPORT jintArray JNICALL Java_org_nx2a_ExternalActivity_externalMenuPixels(JN
     if (out) (*env)->SetIntArrayRegion(env, out, 0, (jsize)(count + 2), argb);
     free(argb); free(pixels); return out;
 }
+static const char *ov_display_label(const ov_ctl *c) {
+    if (!dm_overlay_xbox_layout || !dm_overlay_xbox_layout()) return c->label;
+    if (c->btn == DM_BTN_A) return "B";
+    if (c->btn == DM_BTN_B) return "A";
+    if (c->btn == DM_BTN_X) return "Y";
+    if (c->btn == DM_BTN_Y) return "X";
+    if (c->btn == DM_BTN_ZL) return "LT";
+    if (c->btn == DM_BTN_L) return "LB";
+    if (c->btn == DM_BTN_R) return "RB";
+    if (c->btn == DM_BTN_ZR) return "RT";
+    return c->label;
+}
 static void ov_raster(uint8_t *px, uint32_t w, uint32_t h, uint32_t sh) {
     memset(px, 0, (size_t)w * (h + sh) * 4);
     int ts = h > 600 ? 3 : 2;
@@ -765,7 +784,8 @@ static void ov_raster(uint8_t *px, uint32_t w, uint32_t h, uint32_t sh) {
         if (ov_round(c)) ov_circle(px, w, h, b[0], b[1], b[2], c->kind == OV_BUTTON ? 2.5f : 3.0f);
         else ov_box_ring(px, w, h, c, b, 2.5f);
         int ls = ts; while (ls > 1 && PF_CAP * ls > fminf(b[2], b[3])) ls--;   // smaller on a small button (-, +)
-        if (c->label[0]) ov_text(px, w, h, b[0], b[1], c->label, ls);
+        const char *lbl = ov_display_label(c);
+        if (lbl[0]) ov_text(px, w, h, b[0], b[1], lbl, ls);
     }
     ov_canvas strip = {px, w, 0, 0, w, h + sh};
     for (int i = 0; i < SP_N; i++) {   // the sprites (the knobs are drawn only as sprites, where the finger has them)
@@ -1491,6 +1511,10 @@ uint64_t mtl_present(const tex_t *t, double period, const int crop[4]) {
               (unsigned long long)d[0][0], (unsigned long long)d[0][1], (unsigned long long)d[0][2], (unsigned long long)d[0][3], (unsigned long long)d[0][4], (unsigned long long)d[0][5],
               (unsigned long long)d[1][0], (unsigned long long)d[1][1], (unsigned long long)d[1][2], (unsigned long long)d[1][3], (unsigned long long)d[1][4], (unsigned long long)d[1][5],
               (unsigned long long)d[2][0], (unsigned long long)d[2][1], (unsigned long long)d[2][2], (unsigned long long)d[2][3], (unsigned long long)d[2][4], (unsigned long long)d[2][5]); }
+        { extern uint64_t g_tbdr_stats[4]; static uint64_t prev[4]; uint64_t d[4], total = 0;
+          for (int k = 0; k < 4; k++) { uint64_t now = __atomic_load_n(&g_tbdr_stats[k], __ATOMIC_RELAXED); d[k] = now - prev[k]; prev[k] = now; total += d[k]; }
+          if (total) VKLOG("TBDR pass opts (last 600 presents): fast_clear %llu, dep_drop %llu, depth_store_none %llu, stencil_none %llu",
+                           (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2], (unsigned long long)d[3]); }
         { extern uint64_t g_order_kept, g_order_ended; static uint64_t pk, pn;   // gfx_vk_exec.c g_order_keep
           if (g_order_kept + g_order_ended > pk + pn) VKLOG("order-only barriers per frame (last 600): %.1f kept inside their pass, %.1f ended it", (g_order_kept - pk) / 600.0, (g_order_ended - pn) / 600.0);
           pk = g_order_kept; pn = g_order_ended; }

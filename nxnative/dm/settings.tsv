@@ -222,6 +222,7 @@ DM_SVC_SPIN	bool		debug	live	hle_thread.c	the SVC layer's lock G and guest waits
 DM_SVC_SPIN_US	bool		debug	live	hle_thread.c	how long a guest wait spins before it parks (30)
 DM_SXS_FAST_AO	bool	1	profile	start	gfx_vk_shader.c	Sonic X Shadow Generations: bypass the 261-tap HBAO pixel shaders with a fast (1,1,1,1) early-return
 DM_SXS_FAST_SSSS	bool	1	profile	start	gfx_vk_shader.c gfx_vk_exec.c	Sonic X Shadow Generations: bypass the two expensive SSSS skin-blur passes by combining diffuse+specular directly in tiled deferred compute
+DM_SXS_GBUF_UNORM8	bool	1	profile	start	gfx_vk_shader.c	Sonic X Shadow Generations: fix MRT G-buffer UNORM8 material flag rounding (+0.5 -> +0.0) and Trunc(*255) -> RoundEven(*255) decode
 DM_SXS_QUALITY	int	2	profile	live	front_android.c loader.c	Sonic X Shadow Generations: graphics preset (0 = Low (all 4 shadow jobs off, bloomScale=0, scatter/height-fog/refl/decals/RLR/SSAO/SSSS off), 1 = Medium (512x512x2 shadows, bloom on, RLR/SSAO/SSSS off), 2 = High (stock 1024x1024x4 + all FX); auto-Low on < 2600 MHz SoCs)
 DM_SXS_TILE_SUBGROUP	str	auto	profile	start	gfx_vk_core.c	Auto: require subgroup 64 for Shadow tiled deferred 8x8 compute shaders on Adreno GPUs reporting subgroupSize 128; 0 restores driver choice
 DM_SYMCHECK	str		debug	?	loader.c	
@@ -248,6 +249,7 @@ DM_TOUCH_HAPTICS	int		debug,ios	?	DmGamepad.m
 DM_TOUCH_LOG	str		debug	?	hle_touch.c	DM_TOUCH_LOG=1 also logs each gesture entry (up to 500 lines)
 DM_UDC_SELFTEST	str		debug,ios	?	nvn_mtl.m	
 DM_VK_ASYNC_PIPE	bool	1	profile	live	gfx_vk_exec.c	0 = new pipelines are built on the replay thread, not in the background
+DM_VK_BC_CPU_HALF	bool	0	profile	start	gfx_vk_tex.c	downsample >=512 CPU-decoded BC textures 2x2 on GPUs without hardware BC (auto-enabled on <=4.5 GiB RAM)
 DM_VK_BC_DRAW	int	0	profile	start	gfx_vk_tex.c	BC texture stand-in mode for drivers without BC: 0 = off
 DM_VK_BIND_DUMP	str		debug	start	gfx_vk_exec.c	writes the storage of the texture that binding of that pixel shader really resolved to (at most 8 files) to `$DM_ROOT/bind_<fs>_b<binding>_<w>x<h>_f<format>_s<serial>.bin` (the current folder when `DM_ROOT` is unset); slots alone are polluted by stale entries of earlier draws
 DM_VK_CAPTURE	str		debug,ios	?	hle_vk.m	
@@ -259,12 +261,14 @@ DM_VK_COMPUTE_WARM_MAX	int		debug	?	gfx_vk_exec.c
 DM_VK_CPU_READY	bool		debug	?	gfx_vk_exec.c	
 DM_VK_CRUMBS	bool		debug	start	gfx_vk_exec.c	for a device lost (GPU hang): each pass end and dispatch writes its number into host-visible memory after a full barrier; when the device is lost the log names the last work the GPU finished and the passes after it, with their shaders. Slows the GPU
 DM_VK_DBG_DRAW	int		debug	start	gfx_vk_exec.c	bisection aids: skip command kinds; 1 no draw calls, 2 no vertex buffers, 4 no descriptor sets
-DM_VK_DRIVER	str		porter	start	gfx_vk_core.c	the Vulkan driver library in the APK (porter --vulkan-driver, e.g. Turnip)
+DM_VK_DRIVER	str		porter	start	gfx_vk_core.c	the Vulkan driver library in the APK or an absolute path to a custom Vulkan .so driver
+DM_VK_DRIVER_GUARD	str		debug	start	front_android.c gfx_vk_core.c	crash-recovery marker path unlinked after Vulkan device creation succeeds
 DM_VK_DROP_UNUSED_DEP	bool	0	profile	start	gfx_vk_exec.c	detach unused depth/stencil attachments on lazy passes when bounded lookahead proves no draw or clear in the pass touches depth or stencil
 DM_VK_DYN_SSBO	bool	0	debug	start	gfx_vk_shader.c	dynamic storage-buffer offsets (0 = default static descriptor per SSBO offset; 1 = opt-in dynamic SSBO)
 DM_VK_DYN_UBO	bool		debug	start	gfx_vk_shader.c	no dynamic uniform-buffer offsets (descriptor reuse drops)
 DM_VK_FAST_CLEAR	bool	0	profile	start	gfx_vk_exec.c	use direct vkCmdClearColorImage / vkCmdClearDepthStencilImage for 0-draw clear-only passes without loading uncleared attachments
 DM_VK_FAST_LOAD	bool	1	profile	live	gfx_vk_exec.c	upgrade colour attachment LOAD_OP_LOAD to DONT_CARE when first draw is an opaque full-screen triangle covering the pass
+DM_VK_DS_STORE_NONE	bool	1	profile	start	gfx_vk_exec.c	use VK_ATTACHMENT_STORE_OP_NONE / LOAD_OP_NONE for read-only depth and untouched stencil attachments
 DM_VK_FDZ	bool	1	profile	live	gfx_vk_exec.c	no fragment-depth variants: draws that test a depth buffer a fragment shader wrote through `gl_FragDepth` (in the last two presents) normally get a variant of their fragment shader that writes `gl_FragDepth = gl_FragCoord.z`, the same depth tested after the shader, out of Adreno's early culling, whi
 DM_VK_FLIPY	bool		debug	live	gfx_vk_exec.c	the old clip-space y convention (pictures flip)
 DM_VK_FP16	int	1	profile	start	gfx_vk_shader.c	decorate safe fragment ALU instructions with RelaxedPrecision (FP16) on mobile GPUs (0 = full FP32, 1 = all fragment shaders, 2 = G-buffer MRT >=3 outputs only)
@@ -288,11 +292,12 @@ DM_VK_MIP_MAX	int		debug	start	gfx_vk_tex.c	caps every sampler's `maxLod` at tha
 DM_VK_MT_REPLAY	bool	0	profile	start	gfx_vk_dq.c	two-stage replay: the vkCmd* calls (40 of them) are copied into a 32 MB ring and a "vk record" thread makes the real calls in order; the calls that end, submit or present a command buffer (and pool resets, waits) wait for the ring to empty first; a call with a pNext the copy does not know runs direc
 DM_VK_NAN_MINMAX	str		debug	?	gfx_vk_shader.c	
 DM_VK_NARROW_BAR	bool	1	profile	start	gfx_vk_core.c	use narrower attachment-to-shader barriers between graphics passes that do not write SSBO/storage memory (0 = ALL_GRAPHICS)
+DM_VK_NARROW_OP_BARRIER	bool	0	profile	start	gfx_vk_exec.c	use vk_img_barrier_nvn instead of ALL_COMMANDS dedup on OP_BARRIER pass ends
 DM_VK_NOCULL	str		debug	start	gfx_vk_exec.c	no face culling (test for winding bugs)
 DM_VK_NOPCACHE	str		debug	start	gfx_vk_pipeline_cache.inc	start with an empty Vulkan pipeline cache (the saved one is ignored; app-owned files cannot be deleted over adb)
 DM_VK_NOPREWARM	str		debug	start	gfx_vk_exec.c	no pipeline prewarm, and no compute pipelines made ahead at the first submission
 DM_VK_NO_ZEROCOPY	str		debug	?	gfx_vk_core.c	DM_VK_NO_ZEROCOPY (set at all): every pool copied
-DM_VK_ORDER_KEEP	int		debug	?	gfx_vk_exec.c	
+DM_VK_ORDER_KEEP	int	0	profile	live	gfx_vk_exec.c	0=off, 1=keep pass across ORDER_* (0x7), 2=also keep across INVALIDATE_TEXTURE|ZCULL (0x97) when pass has no shader-memory/TF writes
 DM_VK_PACE	bool		debug	live	gfx_vk_present.c	present without desired times (`VK_GOOGLE_display_timing`): frames go out at the first vsync after they are latched, as before. On, each frame is timed at the last one's plus the game's period on the display's vsync grid; the log's `[perf] display timing` line counts resyncs (a longer frame where th
 DM_VK_PASSDUMP	bool		debug	live	gfx_vk_exec.c	dump each pass's first colour target and its depth (PPM, NaN counts, depth stretched) for one frame; `=N` waits N−1 presents first. **The dump adds barriers and depth reads, which can hide bugs**
 DM_VK_PASSDUMP_CROP	str		debug	live	gfx_vk_exec.c	Copy only this bounded rectangle of the selected colour image, reducing memory and disk use for temporal numeric probes. Origin is logged; an empty value restores full images.
@@ -388,6 +393,7 @@ DM_VK_X_RDKEEP	hex		debug	live	gfx_vk_exec.c	runs of rasterizer-discard draws (v
 DM_VK_X_SETVERIFY	bool		debug	?	gfx_vk_exec.c	
 DM_VK_X_SKIPFS	hex		debug	live	gfx_vk_exec.c	Skip draws with one of up to 16 fragment shader keys for pass/shader bisection. Diagnostic only: this deliberately removes rendering. `=0` clears the list.
 DM_VK_X_SKIPVS	hex		debug	live	gfx_vk_exec.c	leave out the draws whose vertex shader key (hex, as the traces print it; up to 8) is listed: bisect which shaders an artifact needs, a group at a time (it found XC3's slivers from 40 candidates in 4 rounds)
+DM_VK_ZC_CHUNK_MB	int	0	profile	start	gfx_vk_core.c	override zero-copy pool chunk size in MiB (16..256; default 64 on <=4.5 GiB RAM, 128 on <=6.5 GiB, 256 otherwise)
 DM_VK_ZEROCOPY_LAZY	int		debug	start	gfx_vk_core.c	which zero-copy pools get their buffer only when the GPU first uses them (vk_pool_of, pool_back: a slab's slot or a kept buffer as at creation; until then the game's own cached, swappable pages): `0` none; `1` also the chunks of pools over 256 MB (`ZC_CHUNK`; Pokopia on the Thor, 4.96 GB of pools of
 DM_VK_ZEROCOPY_MAX_MB	int	0	profile	?	gfx_vk_core.c	pools above this many MB are not mapped zero-copy; 0 = no limit
 DM_VSYNC_HZ	float		debug	?	hle_sdk16.c	

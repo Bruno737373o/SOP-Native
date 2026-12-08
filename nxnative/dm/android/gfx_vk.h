@@ -51,7 +51,7 @@ typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
-    int has_bc, has_astc, has_gs, has_gs_pointsize, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count, has_u8, has_img_fmt_list;
+    int has_bc, has_astc, has_gs, has_gs_pointsize, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_draw_count, has_u8, has_img_fmt_list, has_store_none, has_load_none;
     int has_divisor;       // vertexAttributeInstanceRateDivisor (VK_EXT_vertex_attribute_divisor or the KHR one): streams stepping per N instances (build_pipeline)
     float max_aniso;
     // subgroups (vk_init): VkPhysicalDeviceSubgroupProperties' size, stages, operations and quadOperationsInAllStages; VkPhysicalDeviceSubgroupSizeControlProperties'
@@ -107,15 +107,20 @@ uint64_t vk_fence_done(void);   // the highest submission fence the GPU has comp
 typedef struct { VkFormat vk; VkComponentMapping swz; uint8_t kind; uint8_t depth, stencil, compressed, is_int, is_sint, bw, bh, bpb, dec, dbpp; } vkfmt_t;
 const vkfmt_t *vk_fmt(int nvn_format);   // NULL when the format has no Vulkan counterpart on this device
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst);   // (f->dec) gfx_vk_tex.c bc_decode
+void vk_bc_downsample_2x(const vkfmt_t *f, const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst);
 typedef struct vkimg vkimg_t;
 struct vkimg {
     VkImageUsageFlags usage; VkImageCreateFlags cflags;   // as created (an imageless framebuffer names them)
     VkImage img; VkDeviceMemory mem; void *sub; VkFormat fmt; VkImageViewType vtype; VkImageAspectFlags aspect;
     uint32_t w, h, d, layers, levels, samples; int target, nvn_format;
+    uint32_t orig_levels;
+    uint8_t bc_half;
     uint64_t gpu_bytes;
     VkImageLayout layout;           // version 1 keeps every image in GENERAL after its first use
     uint8_t family_formats, family_closed;   // logical family members already shared; packaged metadata prevents adding new formats
     int packaged;                   // filled from guest memory (deswizzled upload), re-uploaded when its pages change
+    uint8_t is_shadow_btnimg;       // Shadow button prompt atlas (ui_cmn_btnimg_pltf_nx64), swaps live with DM_PAD_LABEL
+    uint32_t btnimg_gen;            // g_pad_btnimg_gen at last upload when is_shadow_btnimg is set
     uint64_t pkg_stamp; const void *pkg_span; uint64_t pkg_seen;
     uint64_t pkg_hash;              // hash of the guest bytes it was last uploaded from: pages written around it with its own bytes unchanged keep what the GPU wrote (gfx_vk_tex.c vk_tex)
     const uint8_t *pkg_mem; size_t pkg_len; uint64_t pkg_used; int pkg_released;   // its storage, the present it was last drawn at, protection given up (vk_tex_sweep)
@@ -176,6 +181,9 @@ void vk_barrier_dirty(void);
 void vk_img_barrier_lrz(VkCommandBuffer cb, int write);
 extern int g_vk_nubd, g_vk_readback_ranges;
 void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im);   // first use: transition from UNDEFINED to GENERAL (and upload a packaged texture)
+void vk_tex_pad_layout_changed(void);                 // bump generation so cached button prompt atlases re-upload live
+const uint8_t *vk_btnimg_copy_b2t(vkimg_t *im, const uint8_t *src, size_t row_stride, uint32_t w, uint32_t h,
+                                  uint32_t mip, int32_t ox, int32_t oy, size_t *out_pitch, size_t *out_bytes);
 
 // ---- shaders (gfx_vk_shader.c) ----
 enum { RK_SUPPORT, RK_CBUF, RK_C1, RK_DRV, RK_SBUF, RK_UBO_PTR, RK_SBUF_UBO, RK_TEX, RK_TBUF, RK_IMG, RK_IMG_TBUF, RK_TEX_C2A, RK_TEX_UBO, RK_TBUF_UBO, RK_IMG_UBO, RK_TEXD, RK_SAMPD, RK_UNKNOWN = 255 };
@@ -199,6 +207,8 @@ typedef struct {
     uint8_t fs_discard, vs_fsq;         // fs_discard: OpKill/Demote/Terminate in fragment shader; vs_fsq: attribute-less VertexIndex fullscreen triangle VS
     uint32_t in_locs, out_locs;         // the vec4 (or per-vertex vec4) inputs and outputs it declares, by location
     int setmemo;                        // gfx_vk_exec.c stage_set: 1 its set may be memoized per stage, 2 not (it reads handles or addresses from uniform buffer memory), 0 not known yet
+    uint8_t memo_ntex;
+    uint8_t memo_tex_slot[16];          // scalar RK_TEX slot indices mixed into stage_set memo bucket (gfx_vk_exec_descriptors.inc)
     int wmem;                           // gfx_vk_exec.c shader_wmem: 1 it writes memory (stores to storage buffers or images, atomics), 2 not, 0 not known yet
     int gs_split; VkShaderModule gs_mod[2]; // 1: effects/raster modules ready, 2: cannot safely separate, 0: not checked
 } vkshader_t;

@@ -147,13 +147,14 @@ static uint64_t g_lst_rd[48]; static int g_lst_nrd;
 // the images each stage's set was last collected with (prepare_draw: a memoized set keeps its last collection's), for the order barrier check below
 typedef struct { uint64_t pool; int64_t off, size; } stimg_t;
 static stimg_t g_stimg[3][32]; static int g_stn[3], g_coll_st = -1;
-// Order-only barriers inside a pass (profile key order_keep; DM_VK_ORDER_KEEP=0/1, live, overrides it). Every barrier ends the pass (OP_BARRIER), and on a tiled GPU each
+// Order-only barriers inside a pass (profile key order_keep; DM_VK_ORDER_KEEP=0/1/2, live, overrides it). Every barrier ends the pass (OP_BARRIER), and on a tiled GPU each
 // pass begun again on the same attachments stores and loads all of them: Monster Hunter Rise orders its fragments (NVN barrier 0x2, sometimes 0x1) between almost every
-// draw of its decal, transparent and effect passes on the 960x540 scene (B10G11R11 + R8 + D24S8), 98 of its 182 passes a frame begun again that way. With the key a barrier
-// of only ORDER_PRIMITIVES / ORDER_FRAGMENTS / ORDER_FRAGMENTS_TILED leaves the pass open and is decided at the next draw (prepare_draw): the pass ends there, with the
-// barrier, when that draw samples one of the pass's attachments, or a shader of it or of an earlier draw of the pass writes memory (shader_wmem). Attachment writes
-// themselves keep their order inside a pass (primitive order). Off by default: Xenoblade Chronicles 3's characters tore with such barriers kept
-static int g_order_keep, g_order_pending, g_order_check, g_pass_wmem; uint64_t g_order_kept, g_order_ended;   // (kept / ended: gfx_vk_present.c reports them)
+// draw of its decal, transparent and effect passes on the 960x540 scene (B10G11R11 + R8 + D24S8), 98 of its 182 passes a frame begun again that way. With DM_VK_ORDER_KEEP=1
+// a barrier of only ORDER_* (0x7) leaves the pass open; with =2, INVALIDATE_TEXTURE (0x10) and INVALIDATE_ZCULL (0x80) (0x97) are also deferred while the open pass has not
+// written shader memory or transform feedback, and decided at the next draw (prepare_draw): the pass ends there with the barrier when that draw samples one of the pass's
+// attachments or writes memory (shader_wmem). Attachment writes keep primitive order inside a pass. Off by default: XC3 characters tore with such barriers kept
+static int g_order_keep, g_order_pending, g_order_check, g_pass_wmem, g_narrow_op_bar; uint64_t g_order_kept, g_order_ended;   // (kept / ended: gfx_vk_present.c reports them)
+static inline int32_t order_keep_mask(void) { return g_order_keep >= 2 ? 0x97 : 0x7; }
 static void list_reads(const char *what) {
     if (!g_lst_nrd) return;
     char t[1024]; int k = 0; for (int i = 0; i < g_lst_nrd && k < (int)sizeof t - 24; i++) k += snprintf(t + k, sizeof t - k, " %llx", (unsigned long long)g_lst_rd[i]);
@@ -171,10 +172,16 @@ static void cpu_ready_config(void) {
     g_vk_cpu_ready = !(e && !atoi(e));   // live A/B: =0 leaves CPU reads unsynchronized
 }
 static void x_read(void) { cpu_ready_config(); const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws = c ? atoi(c) : 128; g_sub_pass = 0;
+    if (!g_x_cbdraws && (vk_is_mali() || vk_is_adreno6xx() || vk_is_xclipse() || !strcmp(vk_driver_kind(), "qualcomm"))) {
+        g_x_cbdraws = 384;
+        static int logged;
+        if (!logged++) VKLOG("%s GPU/driver: capping DM_VK_CB_DRAWS at %d to avoid command-buffer/tiler overflow", vk_is_mali() ? "Mali" : vk_is_xclipse() ? "Xclipse" : vk_is_adreno6xx() ? "Adreno 6xx" : "Qualcomm proprietary", g_x_cbdraws);
+    }
     const char *fy = getenv("DM_VK_FLIPY"); g_flipy = !(fy && !atoi(fy));   // on unless DM_VK_FLIPY=0
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }
     const char *tp = getenv("DM_VK_TRACE_PASS"); g_x_tracepass = tp ? atoi(tp) : -1;
-    { const char *e = getenv("DM_VK_ORDER_KEEP"); g_order_keep = e ? atoi(e) != 0 : DM_GAME_ORDER_KEEP; g_order_pending = g_order_check = 0; }
+    { const char *e = getenv("DM_VK_ORDER_KEEP"); g_order_keep = e ? atoi(e) : DM_GAME_ORDER_KEEP; g_order_pending = g_order_check = 0; }
+    { const char *nb = getenv("DM_VK_NARROW_OP_BARRIER"); g_narrow_op_bar = nb && atoi(nb) != 0; }
     { static uint64_t until; static int done; const char *la = getenv("DM_VK_LIST_AT");   // DM_VK_LIST_AT=<present>: the pass list of every submission over two presents from there
       if (la && !done && g_tex_frame >= (uint64_t)atoll(la)) { done = 1; until = g_tex_frame + 2; }
       if (until && g_tex_frame < until) { g_x_tracepass = -2; g_x_listpasses = 1; g_lst_nrd = 0; VKLOG("--- submission at present %llu", (unsigned long long)g_tex_frame); } }

@@ -1450,6 +1450,101 @@ static int extract_program_romfs(
     return rc;
 }
 
+static int open_container_table(
+    int fd,
+    uint8_t **out_tbl,
+    uint32_t *out_n,
+    uint32_t *out_st_sz,
+    uint32_t *out_stride,
+    uint64_t *out_data_base,
+    char *err,
+    size_t err_cap) {
+    uint8_t hdr[16];
+    if (pread_all(fd, hdr, sizeof(hdr), 0) == 0 && memcmp(hdr, "PFS0", 4) == 0) {
+        uint32_t n_ents = rd32(hdr + 4), st_sz = rd32(hdr + 8);
+        if (n_ents == 0 || n_ents > 1024 || st_sz > (1u << 20)) {
+            set_err(err, err_cap, "Corrupted NSP table (PFS0).");
+            return -1;
+        }
+        size_t tbl_sz = (size_t)n_ents * 24u + st_sz;
+        uint8_t *tbl = malloc(tbl_sz);
+        if (!tbl) { set_err(err, err_cap, "Out of memory for NSP header."); return -1; }
+        if (pread_all(fd, tbl, tbl_sz, 16) != 0) {
+            free(tbl); set_err(err, err_cap, "Failed to read NSP entry table."); return -1;
+        }
+        *out_tbl = tbl; *out_n = n_ents; *out_st_sz = st_sz; *out_stride = 24u;
+        *out_data_base = 16ull + tbl_sz;
+        return 0;
+    }
+
+    static const uint64_t xci_bases[2] = {0ull, 0x1000ull};
+    for (size_t bi = 0; bi < 2; bi++) {
+        uint64_t xci_base = xci_bases[bi];
+        uint8_t head[0x40];
+        if (pread_all(fd, head, sizeof(head), xci_base + 0x100u) != 0 || memcmp(head, "HEAD", 4) != 0) continue;
+        uint64_t root_off = xci_base + rd64(head + 0x30);
+        uint8_t rh[16];
+        if (pread_all(fd, rh, sizeof(rh), root_off) != 0 || memcmp(rh, "HFS0", 4) != 0) {
+            set_err(err, err_cap, "Corrupted XCI root HFS0 header.");
+            return -1;
+        }
+        uint32_t rn = rd32(rh + 4), rst_sz = rd32(rh + 8);
+        if (rn == 0 || rn > 64 || rst_sz > (1u << 20)) {
+            set_err(err, err_cap, "Corrupted XCI root HFS0 table.");
+            return -1;
+        }
+        size_t rtbl_sz = (size_t)rn * 64u + rst_sz;
+        uint8_t *rtbl = malloc(rtbl_sz);
+        if (!rtbl) { set_err(err, err_cap, "Out of memory for XCI root table."); return -1; }
+        if (pread_all(fd, rtbl, rtbl_sz, root_off + 16ull) != 0) {
+            free(rtbl); set_err(err, err_cap, "Failed to read XCI root table."); return -1;
+        }
+        uint64_t root_data = root_off + 16ull + rtbl_sz;
+        const char *rst = (const char *)(rtbl + (size_t)rn * 64u);
+        int found_sec = 0;
+        uint64_t sec_off = 0;
+        for (uint32_t i = 0; i < rn; i++) {
+            uint64_t poff = rd64(rtbl + (size_t)i * 64u);
+            uint32_t pnoff = rd32(rtbl + (size_t)i * 64u + 16u);
+            if (pnoff >= rst_sz) continue;
+            const char *pnm = rst + pnoff;
+            size_t maxl = rst_sz - pnoff;
+            if (strnlen(pnm, maxl) < maxl && strcasecmp(pnm, "secure") == 0) {
+                sec_off = root_data + poff;
+                found_sec = 1;
+                break;
+            }
+        }
+        free(rtbl);
+        if (!found_sec) {
+            set_err(err, err_cap, "Missing secure HFS0 partition in XCI.");
+            return -1;
+        }
+        uint8_t sh[16];
+        if (pread_all(fd, sh, sizeof(sh), sec_off) != 0 || memcmp(sh, "HFS0", 4) != 0) {
+            set_err(err, err_cap, "Corrupted XCI secure HFS0 header.");
+            return -1;
+        }
+        uint32_t sn = rd32(sh + 4), sst_sz = rd32(sh + 8);
+        if (sn == 0 || sn > 1024 || sst_sz > (1u << 20)) {
+            set_err(err, err_cap, "Corrupted XCI secure HFS0 table.");
+            return -1;
+        }
+        size_t stbl_sz = (size_t)sn * 64u + sst_sz;
+        uint8_t *stbl = malloc(stbl_sz);
+        if (!stbl) { set_err(err, err_cap, "Out of memory for XCI secure header."); return -1; }
+        if (pread_all(fd, stbl, stbl_sz, sec_off + 16ull) != 0) {
+            free(stbl); set_err(err, err_cap, "Failed to read XCI secure entry table."); return -1;
+        }
+        *out_tbl = stbl; *out_n = sn; *out_st_sz = sst_sz; *out_stride = 64u;
+        *out_data_base = sec_off + 16ull + stbl_sz;
+        return 0;
+    }
+
+    set_err(err, err_cap, "Selected file is not an NSP (PFS0) or XCI (HEAD/HFS0) game dump.");
+    return -1;
+}
+
 int dm_nsp_extract_ex(
     int nsp_fd,
     const uint8_t *keys_buf,
@@ -1473,33 +1568,14 @@ int dm_nsp_extract_ex(
     sxmp_table_t sxmp;
     if (sxmp_load(sxmp_buf, sxmp_len, &sxmp, err_buf, err_cap) != 0) return -1;
 
-    uint8_t pfs_peek[16];
-    if (pread_all(nsp_fd, pfs_peek, 16, 0) != 0 || memcmp(pfs_peek, "PFS0", 4) != 0) {
+    uint8_t *tbl = NULL;
+    uint32_t n_ents = 0, st_sz = 0, stride = 0;
+    uint64_t pfs_data_base = 0;
+    if (open_container_table(nsp_fd, &tbl, &n_ents, &st_sz, &stride, &pfs_data_base, err_buf, err_cap) != 0) {
         sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Selected file is not an NSP container (missing PFS0 header).");
         return -1;
     }
-    uint32_t n_ents = rd32(pfs_peek + 4), st_sz = rd32(pfs_peek + 8);
-    if (n_ents == 0 || n_ents > 1024 || st_sz > (1u << 20)) {
-        sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Corrupted NSP table (PFS0).");
-        return -1;
-    }
-    size_t tbl_sz = (size_t)n_ents * 24u + st_sz;
-    uint8_t *tbl = malloc(tbl_sz);
-    if (!tbl) {
-        sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Out of memory for NSP header.");
-        return -1;
-    }
-    if (pread_all(nsp_fd, tbl, tbl_sz, 16) != 0) {
-        free(tbl);
-        sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Failed to read NSP entry table.");
-        return -1;
-    }
-    uint64_t pfs_data_base = 16ull + tbl_sz;
-    const char *st = (const char *)(tbl + (size_t)n_ents * 24u);
+    const char *st = (const char *)(tbl + (size_t)n_ents * stride);
 
     tik_entry_t *tiks = calloc(n_ents, sizeof(tik_entry_t));
     size_t ntiks = 0;
@@ -1510,9 +1586,9 @@ int dm_nsp_extract_ex(
         return -1;
     }
     for (uint32_t i = 0; i < n_ents; i++) {
-        uint64_t off  = rd64(tbl + i * 24);
-        uint64_t sz   = rd64(tbl + i * 24 + 8);
-        uint32_t noff = rd32(tbl + i * 24 + 16);
+        uint64_t off  = rd64(tbl + (size_t)i * stride);
+        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
+        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
         if (noff >= st_sz) continue;
         const char *nm = st + noff;
         size_t maxl = st_sz - noff;
@@ -1537,9 +1613,9 @@ int dm_nsp_extract_ex(
     int saw_any_nca3 = 0;
 
     for (uint32_t i = 0; i < n_ents; i++) {
-        uint64_t off  = rd64(tbl + i * 24);
-        uint64_t sz   = rd64(tbl + i * 24 + 8);
-        uint32_t noff = rd32(tbl + i * 24 + 16);
+        uint64_t off  = rd64(tbl + (size_t)i * stride);
+        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
+        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
         if (noff >= st_sz || sz < 0xC00) continue;
         const char *nm = st + noff;
         size_t maxl = st_sz - noff;
@@ -1577,14 +1653,14 @@ int dm_nsp_extract_ex(
     if (!saw_any_nca3) {
         free(tiks);
         sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Failed to decrypt NCA headers in NSP. Check header_key in prod.keys.");
+        set_err(err_buf, err_cap, "Failed to decrypt NCA headers in NSP/XCI. Check header_key in prod.keys.");
         return -1;
     }
     if (!progs[0].found || !progs[1].found) {
         free(tiks);
         sxmp_free(&sxmp);
         set_err(err_buf, err_cap,
-                "Missing Sonic X Shadow Generations Program NCA(s) in NSP (%s%s%s).",
+                "Missing Sonic X Shadow Generations Program NCA(s) in NSP/XCI (%s%s%s).",
                 progs[0].found ? "" : "Shadow 01005ea01c0fc000",
                 (!progs[0].found && !progs[1].found) ? " and " : "",
                 progs[1].found ? "" : "Sonic 01005ea01c0fc001");

@@ -56,6 +56,8 @@ static inline int ov_beside(const ov_ctl *L, const ov_ctl *c) { return c->ax != 
 // x window heights from its edge and 1 - y up from the bottom at scale 1; at scale s both distances are s times as far, so the whole side scales about
 // its bottom corner. The menu button (anchored to the middle) stays at the top middle, growing down from the top edge, and so do the controls beside it
 // (ov_beside: they scale about their side's top corner, y down from the top edge)
+extern __attribute__((weak)) int dm_overlay_xbox_layout(void);
+extern __attribute__((weak)) int dm_overlay_swap_abxy(void);
 static inline void ov_box(const ov_ctl *c, float W, float H, float b[4]) {   // (c: in OV_LAYOUTS, whose index finds the player's own place and size)
     int l, i = ov_index(c, &l); float s = dm_overlay_scale(), mx, my, cs = 1;
     if (dm_overlay_custom(l, i, &mx, &my, &cs)) { b[0] = mx * W; b[1] = my * H; }
@@ -134,10 +136,20 @@ static inline uint64_t ov_face_combo(const ov_ctl *layout, float x, float y, flo
     return 0;
 }
 int dm_overlay_legacy_touch(void);
+static inline uint64_t ov_xbox_swap_bits(uint64_t bits) {
+    if (!dm_overlay_swap_abxy || !dm_overlay_swap_abxy()) return bits;
+    uint64_t out = bits & ~(DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y);
+    if (bits & DM_BTN_A) out |= DM_BTN_B;
+    if (bits & DM_BTN_B) out |= DM_BTN_A;
+    if (bits & DM_BTN_X) out |= DM_BTN_Y;
+    if (bits & DM_BTN_Y) out |= DM_BTN_X;
+    return out;
+}
 static inline uint64_t ov_button_bits(const ov_ctl *layout, const ov_ctl *button, float x, float y, float W, float H) {
     if (button->btn == DM_BTN_ZR && dm_overlay_legacy_touch()) return DM_BTN_Y; // Legacy moves Boost from ZR to Y on the Switch layout.
     uint64_t pair = (button->btn & (DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y)) ? ov_face_combo(layout, x, y, W, H) : 0;
-    return pair && (pair & button->btn) ? pair : button->btn;
+    uint64_t raw = pair && (pair & button->btn) ? pair : button->btn;
+    return ov_xbox_swap_bits(raw);
 }
 // a d-pad direction's circle in the theme-less drawing: centre offset and radius, in the d-pad's half width (k: 0 right, 1 left, 2 down, 3 up)
 static inline void ov_dpad_dir(int k, float *ox, float *oy, float *r) { float s = 0.42f; *ox = k == 0 ? s * 1.2f : k == 1 ? -s * 1.2f : 0; *oy = k == 2 ? s * 1.2f : k == 3 ? -s * 1.2f : 0; *r = s * 0.75f; }
@@ -159,7 +171,7 @@ void dm_overlay_theme_done(const ov_theme *t);   // the pixels are on the GPU: t
 // (x, y, width, height: the window's for touches, the raster's for drawing), so the touches and the drawing agree ----
 enum { OVM_OVERLAY, OVM_OPACITY, OVM_EDIT, OVM_RUMBLE, OVM_PAD, OVM_SCHEME, OVM_EXPORT, OVM_IMPORT, OVM_AUDIO, OVM_MODE, OVM_SCALE, OVM_DRIVER, OVM_TARGET, OVM_FSR, OVM_QUALITY, OVM_FPS, OVM_DIAGNOSTICS, OVM_RESUME, OVM_TAB, OVM_N };   // OVM_TAB: the tabs' row;
             // OVM_EDIT: the layout editor; OVM_MODE: internal render resolution; OVM_QUALITY: graphics quality preset; OVM_EXPORT, OVM_IMPORT: the save manager (saves_android.c);
-            // OVM_PAD: a controller's face buttons by their position or by their label (front_android.c pad_labels); OVM_SCHEME: Auto/Standard/Classic gamepad layout
+            // OVM_PAD: face buttons Nintendo / Xbox layout (front_android.c pad_labels); OVM_SCHEME: Auto/Standard/Classic gamepad layout
 #define OVM_TABS 3
 #define OVM_PER_TAB 8
 static const int OVM_TAB_ITEMS[OVM_TABS][OVM_PER_TAB] = {
@@ -193,6 +205,7 @@ static inline int ov_menu_state_tab(int state) { return ((state >> 8) & 1) | ((s
 static inline int ov_menu_state_fps(int state) { return (state >> 29) & 3; }
 static const char *const OVM_TARGET_VALUES[] = {"Default", "30 FPS", "60 FPS", "120 FPS"};
 int dm_menu_state(void);
+void dm_driver_label(char *out, int cap);
 enum { OVX_IDLE, OVX_BUSY, OVX_DONE, OVX_NOSAVE, OVX_FAILED };   // Export save: the button; copying; the export's name; the game has not saved yet; failed
 int dm_save_note(char *out, int cap);   // front_android.c: the outcome (OVX_*) and the last export's name, or why it failed
 static inline float ov_menu_scale(void) { float s = dm_overlay_scale(), fit = 0.84f / (OVM_ROWS * OV_MENU_ROW + 2 * OV_MENU_PAD); return s < fit ? s : fit; }

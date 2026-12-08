@@ -42,7 +42,7 @@ typedef struct {
 } dm_extract_callbacks_t;
 
 // Extract both Program 0 (Shadow, 01005ea01c0fc000) and Program 1 (Sonic, 01005ea01c0fc001)
-// from an open NSP file descriptor, applying SXMP mod patches to ExeFS NSOs and unpacking RomFS.
+// from an open NSP (PFS0) or XCI (HEAD + HFS0 secure partition, with or without 0x1000 key area) fd, applying SXMP mod patches to ExeFS NSOs and unpacking RomFS.
 // Writes <out_dir>/mods + <out_dir>/RomFS (Program 0) and <out_dir>/program1/mods + <out_dir>/program1/RomFS (Program 1).
 // Returns 0 on success, -1 on error (with UTF-8 message in err_buf).
 int dm_nsp_extract_ex(

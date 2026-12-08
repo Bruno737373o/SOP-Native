@@ -463,7 +463,7 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
 // first build gave them: the fence it names is the same for the whole submission. Not for compute (its driver segment holds the dispatch size and its storage
 // buffers are marked written), nor for a shader that reads handles or addresses from uniform buffer memory (that memory changes under the same bindings).
 // DM_VK_X_NOSETMEMO=1 (live): always collected. DM_VK_X_SETVERIFY=1 (live): one hit in 64 is collected anyway and compared, [RED] on a difference
-enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 64, MEMO_WAYS = 16 };
+enum { MEMO_CB = 16, MEMO_SB = 16, MEMO_REFS = 48, MEMO_BUCKETS = 128, MEMO_WAYS = 8 };
 enum { REF_TEX_SLOT = 1, REF_SAMP_SLOT = 2, REF_IMG_SLOT = 3, REF_SBUF_SLOT = 4 };
 static uint64_t g_ssbo_slot_gen[6][16];
 // storage buffer / ubo-ptr descriptor (stage_set, set_memo_get)
@@ -527,10 +527,18 @@ static void memo_diag_set(int on) {
     g_memo_diag_active = on;
 }
 extern uint64_t g_ubd_gen;
-static inline unsigned memo_bucket(const vkshader_t *s) { return (unsigned)((s->key ^ (s->key >> 17)) & (MEMO_BUCKETS - 1)); }
+static inline unsigned memo_bucket_for(int st, const vkshader_t *s) {
+    uint64_t k = s->key ^ (s->key >> 17);
+    for (int i = 0; i < (int)s->memo_ntex; i++) {
+        uint64_t h = vk_tex_slot_handle(S.tex[st], S.img[st], s->memo_tex_slot[i]);
+        k = (k ^ h) * 0x9e3779b97f4a7c15ull;
+    }
+    k ^= k >> 33;
+    return (unsigned)(k & (MEMO_BUCKETS - 1));
+}
 static int set_memo_ok(vkshader_t *s) {
     if (!s->setmemo) {
-        int ok = 1, ncb = 0, nsb = 0, nrefs = 0, nimgs = 0;
+        int ok = 1, ncb = 0, nsb = 0, nrefs = 0, nimgs = 0, ntex = 0;
         for (int i = 0; i < s->nbind; i++) {
             const dmsv_bind *b = &s->b[i];
             int k = b->kind;
@@ -538,9 +546,12 @@ static int set_memo_ok(vkshader_t *s) {
                         (k == RK_TEX && b->count == 1) || (k == RK_IMG && b->count <= 1));
             ok &= k_ok && b->samp != RS_UBO && i < 256;
             ncb += (k == RK_CBUF);
+            if (k == RK_TEX && b->count == 1 && b->reg >= 0 && b->reg < 256 && ntex < 16)
+                s->memo_tex_slot[ntex++] = (uint8_t)b->reg;
             if (k == RK_TEX || k == RK_IMG) { nrefs++; nimgs++; if (b->samp == RS_SLOT) nrefs++; }
             else if (k == RK_SBUF) { if (s->dyn[i] == 2) nsb++; else nrefs++; }
         }
+        s->memo_ntex = (uint8_t)ntex;
         s->setmemo = (ok && ncb <= MEMO_CB && nsb <= MEMO_SB && nrefs <= MEMO_REFS && nimgs <= MEMO_REFS) ? 1 : 2;
     }
     return s->setmemo == 1;
@@ -552,7 +563,7 @@ static int set_memo_get(int st, vkshader_t *s, uint32_t *dofs, int *bk_out, int 
     uint64_t prel = __atomic_load_n(&g_pkg_rel_gen, __ATOMIC_ACQUIRE);
     uint64_t dnow = nvn_dirty_now();
     uint32_t gpool = vk_pool_gen();
-    unsigned bk = memo_bucket(s);
+    unsigned bk = memo_bucket_for(st, s);
     unsigned first = g_smemo_last[st][bk] & (MEMO_WAYS - 1);
     int stats = g_prof_on, matched = 0, occupied = 0;
     for (int probe = 0; probe < MEMO_WAYS; probe++) {
@@ -928,7 +939,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs, VkDescri
         if (n++ < 20) VKLOG("[RED] descriptor set memo: stage %d shader %016llx: a fresh set differs from the memo's (hash %016llx / %016llx, um %#llx / %#llx, im %#llx / %#llx, dynamic offsets %s)", st, (unsigned long long)s->key,
                             (unsigned long long)h, (unsigned long long)g_smemo[st][hit_bk][hit_way].h, (unsigned long long)g_num_um, (unsigned long long)vum, (unsigned long long)g_num_im, (unsigned long long)vim, memcmp(vd, dofs, sizeof *dofs * (size_t)s->ndyn) ? "differ" : "same"); }
     if (memo) {
-        unsigned bk = memo_bucket(s);
+        unsigned bk = memo_bucket_for(st, s);
         int slot = -1;
         for (int w_i = 0; w_i < MEMO_WAYS; w_i++) if (g_smemo[st][bk][w_i].s == s && g_smemo[st][bk][w_i].h == h) { slot = w_i; break; }
         if (slot < 0) for (int w_i = 0; w_i < MEMO_WAYS; w_i++) if (!g_smemo[st][bk][w_i].s) { slot = w_i; break; }
