@@ -32,22 +32,12 @@ jobs:
           pip install -r requirements.txt
           pip install gdown pycryptodome
 
-      - name: Download NSP(s) and prod.keys from Google Drive (Secrets)
-        env:
-          GDRIVE_KEYS_ID: ${{ secrets.GDRIVE_KEYS_ID }}
-          GDRIVE_BASE_ID: ${{ secrets.GDRIVE_BASE_ID }}
-          GDRIVE_UPDATE_ID: ${{ secrets.GDRIVE_UPDATE_ID }}
+      - name: Download NSP(s) and prod.keys from Google Drive
         run: |
           mkdir -p .work/game_dump
-          if [ -z "$GDRIVE_KEYS_ID" ] || [ -z "$GDRIVE_BASE_ID" ]; then
-            echo "ERROR: Configure GDRIVE_KEYS_ID and GDRIVE_BASE_ID in Repository Secrets."
-            exit 1
-          fi
-          gdown "$GDRIVE_KEYS_ID" -O .work/prod.keys
-          gdown "$GDRIVE_BASE_ID" -O .work/game_dump/base.nsp
-          if [ -n "$GDRIVE_UPDATE_ID" ]; then
-            gdown "$GDRIVE_UPDATE_ID" -O .work/game_dump/update.nsp
-          fi
+          gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
+          gdown "1_ijg2U1ttZhUW5J66GAiScb78JguC0q4" -O .work/game_dump/base.nsp
+          gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O .work/game_dump/update.nsp
           ls -lh .work/prod.keys .work/game_dump/
 
       - name: Run porter pipeline (rewrite NSOs + translate shaders)
