@@ -1,22 +1,57 @@
-name: Build SonicOrigins-Native APK
+name: Build SonicOrigins-Native APK (Full Porter + Mods + Shaders)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator
+          df -h
+
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Install Python dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          pip install gdown pycryptodome
+
+      - name: Download NSP(s) and prod.keys from Google Drive
+        run: |
+          mkdir -p .work/game_dump
+          # Ajuste qual ID corresponde a cada arquivo, se necessario:
+          gdown --id "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
+          gdown --id "1_ijg2U1ttZhUW5J66GAiScb78JguC0q4" -O .work/game_dump/base.nsp
+          gdown --id "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O .work/game_dump/update.nsp
+
+      - name: Run porter pipeline (rewrite NSOs + translate shaders)
+        run: |
+          python3 -m porter port .work/game_dump \
+            -k .work/prod.keys \
+            -o .work/porter_out \
+            --jobs 4
+
+      - name: Generate origins_mods.bin (SXMP)
+        run: |
+          BUILD_DIR=".work/game_dump/01009FB016286000_build"
+          PATCHED_DIR=$(ls -d "$BUILD_DIR"/patched_* | sort -V | tail -n 1)
+          VER=$(basename "$PATCHED_DIR" | sed 's/^patched_//')
+          EXEFS_DIR="$BUILD_DIR/extract/$VER/exefs"
+          python3 nxnative/dm/android/tools/make_origins_modpatch.py \
+            --exefs "$EXEFS_DIR" \
+            --mods "$PATCHED_DIR" \
+            --out .work/origins_mods.bin
 
       - name: Build libdmhost.so + adrenotools
         run: |
@@ -30,15 +65,24 @@ jobs:
       - name: Pack SonicOrigins-Native.apk
         run: |
           mkdir -p "$HOME/.config/nx2android" .work/final-artifacts
+          BUILD_DIR=".work/game_dump/01009FB016286000_build"
           python3 nxnative/dm/android/tools/pack_origins_apk.py \
             --libdmhost .work/origins-release/libdmhost.so \
             --adrenotools-dir .work/origins-release \
+            --mods .work/origins_mods.bin \
+            --shaders "$BUILD_DIR/android/shaders.dmsv" \
+            --icons-dir "$BUILD_DIR/android" \
             --ndk "$ANDROID_NDK_LATEST_HOME" \
             --sdk-root "$ANDROID_HOME" \
             --version-code "${{ github.run_number }}" \
             --out .work/final-artifacts/SonicOrigins-Native.apk
 
+      - name: Cleanup dumps and keys
+        if: always()
+        run: rm -rf .work/game_dump .work/prod.keys
+
       - uses: actions/upload-artifact@v4
         with:
           name: SonicOrigins-Native-APK
           path: .work/final-artifacts/SonicOrigins-Native.apk
+          retention-days: 7
