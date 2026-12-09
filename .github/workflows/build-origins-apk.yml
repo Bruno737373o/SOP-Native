@@ -51,9 +51,9 @@ jobs:
       - name: Generate origins_mods.bin (SXMP)
         run: |
           BUILD_DIR=".work/game_dump/01009FB016286000_build"
-          PATCHED_DIR=$(ls -d "$BUILD_DIR"/patched_* | sort -V | tail -n 1)
+          PATCHED_DIR=$(ls -d "$BUILD_DIR"/android/patched_* | sort -V | tail -n 1)
           VER=$(basename "$PATCHED_DIR" | sed 's/^patched_//')
-          EXEFS_DIR="$BUILD_DIR/extract/$VER/exefs"
+          EXEFS_DIR="$BUILD_DIR/extract/$VER/ExeFS"
           python3 nxnative/dm/android/tools/make_origins_modpatch.py \
             --exefs "$EXEFS_DIR" \
             --mods "$PATCHED_DIR" \
