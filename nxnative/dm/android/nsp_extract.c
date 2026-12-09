@@ -1,4 +1,4 @@
-// On-device NSP / NCA3 / IVFC / BKTR-LZ4 / SXMP extractor for Sonic X Shadow Generations.
+// On-device NSP/XCI / NCA3 / IVFC / BKTR (Update Patch + LZ4) / DLC (AoC) / SXMP extractor for Sonic Origins.
 // Pure C11 + POSIX + CommonCrypto SHA-256 + zstd + optional ARMv8 Crypto AES-CTR acceleration.
 #include "nsp_extract.h"
 
@@ -21,8 +21,9 @@
 #define HWCAP_AES (1 << 3)
 #endif
 
-#define TITLE_SHADOW 0x01005EA01C0FC000ULL
-#define TITLE_SONIC  0x01005EA01C0FC001ULL
+#define TITLE_ORIGINS_BASE     0x01009FB016286000ULL
+#define TITLE_ORIGINS_UPDATE   0x01009FB016286800ULL
+#define TITLE_ORIGINS_DLC_BASE 0x01009FB016287000ULL
 #define SECTOR_SIZE  0x200U
 #define BKTR_NODE_SZ 0x4000U
 #define IO_CHUNK_SZ  (1U << 20)
@@ -710,12 +711,50 @@ static int apply_nso_sxmp_and_write(
         comp_sz[i]  = rd32(nso + 0x60 + i * 4);
     }
     const uint8_t *build_id = nso + 0x40;
-    const sxmp_mod_t *m = sxmp_find(sxmp, build_id);
+    const sxmp_mod_t *m = (sxmp && sxmp->num_mods > 0) ? sxmp_find(sxmp, build_id) : NULL;
     if (!m) {
-        set_err(err, err_cap,
-                "Unsupported game version in NSP (base v0 / 1.00 Sonic X Shadow Generations required; module %s).",
-                mod_name);
-        return -1;
+        // No SXMP patch for this build_id (e.g. unpatched base or Switch Update):
+        // decompress NSO0 segments into <mods_dir>/<mod_name>.bin
+        uint32_t out_sz = 0;
+        for (int i = 0; i < 3; i++) {
+            uint64_t end = (uint64_t)mem_off[i] + dec_sz[i];
+            if (end > (512ull << 20)) {
+                set_err(err, err_cap, "NSO0 segment %d too large in module %s.", i, mod_name);
+                return -1;
+            }
+            if (end > out_sz) out_sz = (uint32_t)end;
+        }
+        uint8_t *img = calloc(1, out_sz ? out_sz : 1);
+        if (!img) {
+            set_err(err, err_cap, "Out of RAM (%u B) for module %s.", out_sz, mod_name);
+            return -1;
+        }
+        for (int i = 0; i < 3; i++) {
+            if ((size_t)file_off[i] + comp_sz[i] > nso_len) {
+                free(img);
+                set_err(err, err_cap, "Invalid NSO0 segments in module %s.", mod_name);
+                return -1;
+            }
+            if ((flags >> i) & 1u) {
+                if (lz4_block_decompress(nso + file_off[i], comp_sz[i], img + mem_off[i], dec_sz[i]) != 0) {
+                    free(img);
+                    set_err(err, err_cap, "LZ4 decompression error in segment %d of module %s.", i, mod_name);
+                    return -1;
+                }
+            } else {
+                if (comp_sz[i] != dec_sz[i]) {
+                    free(img);
+                    set_err(err, err_cap, "Segment %d size mismatch in module %s.", i, mod_name);
+                    return -1;
+                }
+                memcpy(img + mem_off[i], nso + file_off[i], dec_sz[i]);
+            }
+        }
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s.bin", mods_dir, mod_name);
+        int rc = write_file_bytes(path, img, out_sz, err, err_cap);
+        free(img);
+        return rc;
     }
     uint8_t *img = calloc(1, m->out_size);
     if (!img) {
@@ -774,9 +813,8 @@ static int apply_nso_sxmp_and_write(
     }
     return 0;
 }
-
 // ============================================================================
-// NCA3 Container + Encrypted / BKTR-LZ4 Section Reader
+// NCA3 Container + Encrypted / BKTR (Indirect + AesCtrEx + LZ4) Section Reader
 // ============================================================================
 
 typedef struct {
@@ -784,30 +822,53 @@ typedef struct {
     uint64_t phys_off;
     uint32_t phys_size;
     uint8_t comp_type;
-} bktr_entry_t;
+} bktr_comp_entry_t;
 
 typedef struct {
+    uint64_t virt_off;
+    uint64_t phys_off;
+    int32_t storage_idx; // 0 = base RomFS, 1 = update patch section
+} bktr_reloc_entry_t;
+
+typedef struct {
+    uint64_t offset;
+    uint32_t generation;
+} bktr_aex_entry_t;
+
+typedef struct romfs_src_s {
     int nsp_fd;
     uint64_t nca_file_off;
+    uint64_t sec_rel_off;   // NCA-relative offset of section start
     uint64_t data_base;     // NCA-relative offset of IVFC L5 (0 of RomFS virtual space)
     uint64_t ivfc_l5_size;
     uint8_t ctr_hi[8];
     aes128_ctx_t aes_ctr;
-    int encrypted;          // 1 if enc_type == 3, 0 if enc_type == 1
+    int encrypted;          // 1 if enc_type == 3, 0 if enc_type == 1, 2 if enc_type == 4 (AesCtrEx)
 
-    int is_bktr;
-    uint32_t num_entries;
-    bktr_entry_t *entries;  // num_entries + 1 sentinel with virt_off = end_off
+    // BKTR Compression
+    int is_bktr_comp;
+    uint32_t num_comp_entries;
+    bktr_comp_entry_t *comp_entries; // num_comp_entries + 1 sentinel
     uint32_t cache_idx;
     uint8_t *cache_buf;
     size_t cache_len;
     size_t cache_cap;
+
+    // BKTR Patch (Indirect + AesCtrEx layered over base_src)
+    int is_patch;
+    struct romfs_src_s *base_src;
+    uint32_t num_reloc_entries;
+    bktr_reloc_entry_t *reloc_entries; // num_reloc_entries + 1 sentinel
+    uint32_t num_aex_entries;
+    bktr_aex_entry_t *aex_entries;     // num_aex_entries + 1 sentinel
 } romfs_src_t;
 
 static void romfs_src_free(romfs_src_t *s) {
     if (!s) return;
-    free(s->entries);
+    free(s->comp_entries);
     free(s->cache_buf);
+    free(s->reloc_entries);
+    free(s->aex_entries);
     memset(s, 0, sizeof(*s));
 }
 
@@ -830,6 +891,48 @@ static int nca_read_raw_ctr(
     return 0;
 }
 
+static int read_bktr_table_raw(
+    int nsp_fd,
+    uint64_t nca_file_off,
+    int encrypted,
+    const aes128_ctx_t *aes_ctr,
+    const uint8_t ctr_hi[8],
+    uint64_t tbl_nca_rel_off,
+    uint64_t tbl_sz,
+    uint32_t *out_node_cnt,
+    uint64_t *out_end_off,
+    uint8_t **out_nodes_buf,
+    char *err,
+    size_t err_cap) {
+    uint8_t *hdr_node = malloc(BKTR_NODE_SZ);
+    if (!hdr_node) { set_err(err, err_cap, "Out of memory for BKTR header."); return -1; }
+    if (nca_read_raw_ctr(nsp_fd, nca_file_off, encrypted, aes_ctr, ctr_hi,
+                         tbl_nca_rel_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
+        free(hdr_node);
+        return -1;
+    }
+    uint32_t node_cnt = rd32(hdr_node + 4);
+    uint64_t end_off  = rd64(hdr_node + 8);
+    free(hdr_node);
+
+    if (node_cnt == 0 || node_cnt > 4096 || (uint64_t)(node_cnt + 1) * BKTR_NODE_SZ > tbl_sz) {
+        set_err(err, err_cap, "Unsupported BKTR table (node_cnt=%u).", node_cnt);
+        return -1;
+    }
+    size_t nodes_bytes = (size_t)node_cnt * BKTR_NODE_SZ;
+    uint8_t *nodes_buf = malloc(nodes_bytes);
+    if (!nodes_buf) { set_err(err, err_cap, "Out of memory for BKTR table."); return -1; }
+    if (nca_read_raw_ctr(nsp_fd, nca_file_off, encrypted, aes_ctr, ctr_hi,
+                         tbl_nca_rel_off + BKTR_NODE_SZ, nodes_buf, nodes_bytes, err, err_cap) != 0) {
+        free(nodes_buf);
+        return -1;
+    }
+    *out_node_cnt = node_cnt;
+    *out_end_off = end_off;
+    *out_nodes_buf = nodes_buf;
+    return 0;
+}
+
 static int romfs_src_init(
     romfs_src_t *s,
     int nsp_fd,
@@ -837,19 +940,21 @@ static int romfs_src_init(
     uint64_t sec_rel_off,
     const uint8_t fs_hdr[0x200],
     const aes128_ctx_t *aes_ctr,
-    int encrypted,
+    int enc_mode,
+    romfs_src_t *base_src_opt,
     char *err,
     size_t err_cap) {
     memset(s, 0, sizeof(*s));
     s->nsp_fd = nsp_fd;
     s->nca_file_off = nca_file_off;
-    s->encrypted = encrypted;
+    s->sec_rel_off = sec_rel_off;
+    s->encrypted = enc_mode;
     s->aes_ctr = *aes_ctr;
     for (int k = 0; k < 8; k++) s->ctr_hi[k] = fs_hdr[0x147 - k];
     s->cache_idx = UINT32_MAX;
 
     if (memcmp(fs_hdr + 0x08, "IVFC", 4) != 0) {
-        set_err(err, err_cap, "Missing IVFC header in NCA section 1.");
+        set_err(err, err_cap, "Missing IVFC header in NCA RomFS section.");
         return -1;
     }
     uint32_t num_levels = rd32(fs_hdr + 0x14);
@@ -862,37 +967,103 @@ static int romfs_src_init(
     s->data_base = sec_rel_off + l5_off;
     s->ivfc_l5_size = l5_sz;
 
+    // Update Patch NCA: Indirect (0x100) + AesCtrEx (0x120)
+    if (enc_mode == 2 && base_src_opt) {
+        uint64_t ind_off = rd64(fs_hdr + 0x100);
+        uint64_t ind_sz  = rd64(fs_hdr + 0x108);
+        uint64_t aex_off = rd64(fs_hdr + 0x120);
+        uint64_t aex_sz  = rd64(fs_hdr + 0x128);
+        if (ind_sz == 0 || memcmp(fs_hdr + 0x110, "BKTR", 4) != 0 ||
+            aex_sz == 0 || memcmp(fs_hdr + 0x130, "BKTR", 4) != 0) {
+            set_err(err, err_cap, "Missing BKTR Indirect/AesCtrEx headers in Update NCA.");
+            return -1;
+        }
+        s->is_patch = 1;
+        s->base_src = base_src_opt;
+
+        // Parse Indirect Relocation table
+        uint32_t node_cnt = 0;
+        uint64_t end_off = 0;
+        uint8_t *nodes_buf = NULL;
+        if (read_bktr_table_raw(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
+                                sec_rel_off + ind_off, ind_sz, &node_cnt, &end_off, &nodes_buf, err, err_cap) != 0) {
+            return -1;
+        }
+        uint32_t max_reloc = node_cnt * ((BKTR_NODE_SZ - 16) / 20);
+        s->reloc_entries = malloc((size_t)(max_reloc + 1) * sizeof(bktr_reloc_entry_t));
+        if (!s->reloc_entries) { free(nodes_buf); romfs_src_free(s); set_err(err, err_cap, "Out of memory for BKTR Indirect."); return -1; }
+        uint32_t rtot = 0;
+        for (uint32_t ni = 0; ni < node_cnt; ni++) {
+            const uint8_t *nb = nodes_buf + (size_t)ni * BKTR_NODE_SZ;
+            uint32_t ecnt = rd32(nb + 4);
+            if (ecnt > (BKTR_NODE_SZ - 16) / 20) {
+                free(nodes_buf); romfs_src_free(s);
+                set_err(err, err_cap, "Corrupted BKTR Indirect node %u.", ni);
+                return -1;
+            }
+            for (uint32_t j = 0; j < ecnt; j++) {
+                const uint8_t *eb = nb + 16 + (size_t)j * 20;
+                s->reloc_entries[rtot].virt_off = rd64(eb + 0);
+                s->reloc_entries[rtot].phys_off = rd64(eb + 8);
+                s->reloc_entries[rtot].storage_idx = (int32_t)rd32(eb + 16);
+                rtot++;
+            }
+        }
+        free(nodes_buf);
+        s->reloc_entries[rtot] = (bktr_reloc_entry_t){ end_off, 0, 0 };
+        s->num_reloc_entries = rtot;
+
+        // Parse AesCtrEx table
+        nodes_buf = NULL;
+        if (read_bktr_table_raw(nsp_fd, nca_file_off, 1, &s->aes_ctr, s->ctr_hi,
+                                sec_rel_off + aex_off, aex_sz, &node_cnt, &end_off, &nodes_buf, err, err_cap) != 0) {
+            romfs_src_free(s);
+            return -1;
+        }
+        uint32_t max_aex = node_cnt * ((BKTR_NODE_SZ - 16) / 16);
+        s->aex_entries = malloc((size_t)(max_aex + 1) * sizeof(bktr_aex_entry_t));
+        if (!s->aex_entries) { free(nodes_buf); romfs_src_free(s); set_err(err, err_cap, "Out of memory for BKTR AesCtrEx."); return -1; }
+        uint32_t atot = 0;
+        for (uint32_t ni = 0; ni < node_cnt; ni++) {
+            const uint8_t *nb = nodes_buf + (size_t)ni * BKTR_NODE_SZ;
+            uint32_t ecnt = rd32(nb + 4);
+            if (ecnt > (BKTR_NODE_SZ - 16) / 16) {
+                free(nodes_buf); romfs_src_free(s);
+                set_err(err, err_cap, "Corrupted BKTR AesCtrEx node %u.", ni);
+                return -1;
+            }
+            for (uint32_t j = 0; j < ecnt; j++) {
+                const uint8_t *eb = nb + 16 + (size_t)j * 16;
+                s->aex_entries[atot].offset = rd64(eb + 0);
+                s->aex_entries[atot].generation = rd32(eb + 12);
+                atot++;
+            }
+        }
+        free(nodes_buf);
+        s->aex_entries[atot] = (bktr_aex_entry_t){ end_off, 0 };
+        s->num_aex_entries = atot;
+    }
+
+    // BKTR Compression (0x178)
     uint64_t bkt_off = rd64(fs_hdr + 0x178);
     uint64_t bkt_sz  = rd64(fs_hdr + 0x180);
     if (bkt_sz > 0 && memcmp(fs_hdr + 0x188, "BKTR", 4) == 0) {
-        uint8_t *hdr_node = malloc(BKTR_NODE_SZ);
-        if (!hdr_node) { set_err(err, err_cap, "Out of memory for BKTR header."); return -1; }
-        if (nca_read_raw_ctr(nsp_fd, nca_file_off, encrypted, &s->aes_ctr, s->ctr_hi,
-                             s->data_base + bkt_off, hdr_node, BKTR_NODE_SZ, err, err_cap) != 0) {
-            free(hdr_node);
-            return -1;
-        }
-        uint32_t node_cnt = rd32(hdr_node + 4);
-        uint64_t end_off  = rd64(hdr_node + 8);
-        free(hdr_node);
-
-        if (node_cnt == 0 || node_cnt > 2046 || (uint64_t)(node_cnt + 1) * BKTR_NODE_SZ > bkt_sz) {
-            set_err(err, err_cap, "Unsupported BKTR compression table (node_cnt=%u).", node_cnt);
-            return -1;
-        }
-        size_t nodes_bytes = (size_t)node_cnt * BKTR_NODE_SZ;
-        uint8_t *nodes_buf = malloc(nodes_bytes);
-        if (!nodes_buf) { set_err(err, err_cap, "Out of memory for BKTR table."); return -1; }
-        if (nca_read_raw_ctr(nsp_fd, nca_file_off, encrypted, &s->aes_ctr, s->ctr_hi,
-                             s->data_base + bkt_off + BKTR_NODE_SZ, nodes_buf, nodes_bytes, err, err_cap) != 0) {
-            free(nodes_buf);
+        uint32_t node_cnt = 0;
+        uint64_t end_off = 0;
+        uint8_t *nodes_buf = NULL;
+        // Compression table offset is relative to section start (for patch) or data_base (for standard)
+        uint64_t tbl_rel = s->is_patch ? (sec_rel_off + bkt_off) : (s->data_base + bkt_off);
+        if (read_bktr_table_raw(nsp_fd, nca_file_off, s->encrypted != 0, &s->aes_ctr, s->ctr_hi,
+                                tbl_rel, bkt_sz, &node_cnt, &end_off, &nodes_buf, err, err_cap) != 0) {
+            romfs_src_free(s);
             return -1;
         }
         uint32_t max_entries = node_cnt * ((BKTR_NODE_SZ - 16) / 24);
-        s->entries = malloc((size_t)(max_entries + 1) * sizeof(bktr_entry_t));
-        if (!s->entries) {
+        s->comp_entries = malloc((size_t)(max_entries + 1) * sizeof(bktr_comp_entry_t));
+        if (!s->comp_entries) {
             free(nodes_buf);
-            set_err(err, err_cap, "Out of memory for BKTR entries.");
+            romfs_src_free(s);
+            set_err(err, err_cap, "Out of memory for BKTR compression entries.");
             return -1;
         }
         uint32_t total = 0;
@@ -907,40 +1078,116 @@ static int romfs_src_init(
             }
             for (uint32_t j = 0; j < ecnt; j++) {
                 const uint8_t *eb = nb + 16 + (size_t)j * 24;
-                s->entries[total].virt_off  = rd64(eb + 0);
-                s->entries[total].phys_off  = rd64(eb + 8);
-                s->entries[total].comp_type = eb[16];
-                s->entries[total].phys_size = rd32(eb + 20);
+                s->comp_entries[total].virt_off  = rd64(eb + 0);
+                s->comp_entries[total].phys_off  = rd64(eb + 8);
+                s->comp_entries[total].comp_type = eb[16];
+                s->comp_entries[total].phys_size = rd32(eb + 20);
                 total++;
             }
         }
         free(nodes_buf);
-        s->entries[total].virt_off = end_off;
-        s->entries[total].phys_off = 0;
-        s->entries[total].phys_size = 0;
-        s->entries[total].comp_type = 0;
-        s->num_entries = total;
-        s->is_bktr = 1;
+        s->comp_entries[total] = (bktr_comp_entry_t){ end_off, 0, 0, 0 };
+        s->num_comp_entries = total;
+        s->is_bktr_comp = 1;
     }
     return 0;
 }
 
-static uint32_t bktr_find_entry(const romfs_src_t *s, uint64_t virt_off) {
-    uint32_t lo = 0, hi = s->num_entries;
+static uint32_t bktr_find_comp(const romfs_src_t *s, uint64_t virt_off) {
+    uint32_t lo = 0, hi = s->num_comp_entries;
     while (lo + 1 < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        if (s->entries[mid].virt_off <= virt_off) lo = mid;
+        if (s->comp_entries[mid].virt_off <= virt_off) lo = mid;
         else hi = mid;
     }
     return lo;
 }
 
-static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t len, char *err, size_t err_cap) {
-    if (!s->is_bktr) {
-        return nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
-                                s->data_base + virt_off, dst, len, err, err_cap);
+static uint32_t bktr_find_reloc(const romfs_src_t *s, uint64_t virt_off) {
+    uint32_t lo = 0, hi = s->num_reloc_entries;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->reloc_entries[mid].virt_off <= virt_off) lo = mid;
+        else hi = mid;
     }
-    uint64_t end_limit = s->entries[s->num_entries].virt_off;
+    return lo;
+}
+
+static uint32_t bktr_find_aex(const romfs_src_t *s, uint64_t phys_off) {
+    uint32_t lo = 0, hi = s->num_aex_entries;
+    while (lo + 1 < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (s->aex_entries[mid].offset <= phys_off) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t len, char *err, size_t err_cap);
+
+static int romfs_read_uncompressed(romfs_src_t *s, uint64_t phys_or_virt, uint8_t *dst, size_t len, char *err, size_t err_cap) {
+    if (!s->is_patch) {
+        return nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted != 0, &s->aes_ctr, s->ctr_hi,
+                                s->data_base + phys_or_virt, dst, len, err, err_cap);
+    }
+    // Layered Indirect + AesCtrEx read
+    // Indirect virtual offsets are relative to the patch section start (or IVFC L5; in NCA3 patch sec1, L5 starts at 0x0 of Indirect or sec_rel_off)
+    uint64_t base_l5_off = s->data_base - s->sec_rel_off;
+    size_t done = 0;
+    while (done < len) {
+        uint64_t cur = base_l5_off + phys_or_virt + done;
+        uint32_t ridx = bktr_find_reloc(s, cur);
+        const bktr_reloc_entry_t *re = &s->reloc_entries[ridx];
+        uint64_t next_virt = s->reloc_entries[ridx + 1].virt_off;
+        if (cur < re->virt_off || cur >= next_virt) {
+            set_err(err, err_cap, "BKTR Indirect index error at %" PRIu64 ".", cur);
+            return -1;
+        }
+        uint64_t in_seg = cur - re->virt_off;
+        size_t take = (size_t)(next_virt - cur);
+        if (take > len - done) take = len - done;
+
+        if (re->storage_idx == 0) {
+            uint64_t base_off = re->phys_off + in_seg;
+            uint64_t base_l5_rel = s->base_src->data_base - s->base_src->sec_rel_off;
+            if (base_off >= base_l5_rel) base_off -= base_l5_rel;
+            if (romfs_read(s->base_src, base_off, dst + done, take, err, err_cap) != 0) return -1;
+        } else {
+            uint64_t p_off = re->phys_off + in_seg;
+            size_t pdone = 0;
+            while (pdone < take) {
+                uint64_t pcur = p_off + pdone;
+                uint32_t aidx = bktr_find_aex(s, pcur);
+                const bktr_aex_entry_t *ae = &s->aex_entries[aidx];
+                uint64_t next_aex = s->aex_entries[aidx + 1].offset;
+                size_t ptake = (size_t)(next_aex - pcur);
+                if (ptake > take - pdone) ptake = take - pdone;
+
+                uint8_t gen_ctr_hi[8];
+                memcpy(gen_ctr_hi, s->ctr_hi, 4);
+                uint32_t gen = ae->generation;
+                gen_ctr_hi[4] = (uint8_t)((gen >> 24) & 0xffu);
+                gen_ctr_hi[5] = (uint8_t)((gen >> 16) & 0xffu);
+                gen_ctr_hi[6] = (uint8_t)((gen >> 8) & 0xffu);
+                gen_ctr_hi[7] = (uint8_t)(gen & 0xffu);
+
+                if (nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, 1, &s->aes_ctr, gen_ctr_hi,
+                                     s->sec_rel_off + pcur, dst + done + pdone, ptake, err, err_cap) != 0) {
+                    return -1;
+                }
+                pdone += ptake;
+            }
+        }
+        done += take;
+    }
+    return 0;
+}
+
+static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t len, char *err, size_t err_cap) {
+    if (!s->is_bktr_comp) {
+        return romfs_read_uncompressed(s, virt_off, dst, len, err, err_cap);
+    }
+    uint64_t end_limit = s->comp_entries[s->num_comp_entries].virt_off;
     if (virt_off + len > end_limit) {
         set_err(err, err_cap, "Read past end of compressed RomFS (%" PRIu64 " + %zu > %" PRIu64 ").",
                 virt_off, len, end_limit);
@@ -949,9 +1196,9 @@ static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t le
     size_t done = 0;
     while (done < len) {
         uint64_t cur = virt_off + done;
-        uint32_t idx = bktr_find_entry(s, cur);
-        const bktr_entry_t *e = &s->entries[idx];
-        uint64_t next_virt = s->entries[idx + 1].virt_off;
+        uint32_t idx = bktr_find_comp(s, cur);
+        const bktr_comp_entry_t *e = &s->comp_entries[idx];
+        uint64_t next_virt = s->comp_entries[idx + 1].virt_off;
         if (cur < e->virt_off || cur >= next_virt) {
             set_err(err, err_cap, "BKTR index error at offset %" PRIu64 ".", cur);
             return -1;
@@ -962,8 +1209,7 @@ static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t le
         if (take > len - done) take = len - done;
 
         if (e->comp_type == 0) {
-            if (nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
-                                 s->data_base + e->phys_off + in_block, dst + done, take, err, err_cap) != 0) {
+            if (romfs_read_uncompressed(s, e->phys_off + in_block, dst + done, take, err, err_cap) != 0) {
                 return -1;
             }
         } else if (e->comp_type == 1) {
@@ -983,8 +1229,7 @@ static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t le
                 }
                 uint8_t *cbuf = malloc(e->phys_size ? e->phys_size : 1);
                 if (!cbuf) { set_err(err, err_cap, "Out of memory for compressed LZ4 block."); return -1; }
-                int rc = nca_read_raw_ctr(s->nsp_fd, s->nca_file_off, s->encrypted, &s->aes_ctr, s->ctr_hi,
-                                          s->data_base + e->phys_off, cbuf, e->phys_size, err, err_cap);
+                int rc = romfs_read_uncompressed(s, e->phys_off, cbuf, e->phys_size, err, err_cap);
                 if (rc != 0) { free(cbuf); return -1; }
                 rc = lz4_block_decompress(cbuf, e->phys_size, s->cache_buf, (size_t)block_virt_len);
                 free(cbuf);
@@ -1005,7 +1250,6 @@ static int romfs_read(romfs_src_t *s, uint64_t virt_off, uint8_t *dst, size_t le
     }
     return 0;
 }
-
 // ============================================================================
 // RomFS Tree Walker & Unpacker
 // ============================================================================
@@ -1335,9 +1579,18 @@ static int decrypt_nca_ctr_key(
     return 0;
 }
 
+typedef struct {
+    int found;
+    int fd;
+    uint64_t file_off;
+    uint64_t size;
+    uint64_t tid;
+    uint8_t hdr[0xC00];
+    aes128_ctx_t ctr_ctx;
+} nca_entry_t;
+
 static int extract_program_exefs(
-    int nsp_fd,
-    const nca_prog_t *prog,
+    const nca_entry_t *prog,
     const sxmp_table_t *sxmp,
     const char *mods_dir,
     char *err,
@@ -1369,7 +1622,7 @@ static int extract_program_exefs(
         set_err(err, err_cap, "Out of memory for ExeFS (%" PRIu64 " B).", pfs0_sz);
         return -1;
     }
-    if (nca_read_raw_ctr(nsp_fd, prog->file_off, encrypted, &prog->ctr_ctx, ctr_hi,
+    if (nca_read_raw_ctr(prog->fd, prog->file_off, encrypted, &prog->ctr_ctx, ctr_hi,
                          sec_off + pfs0_off, exefs, (size_t)pfs0_sz, err, err_cap) != 0) {
         free(exefs);
         return -1;
@@ -1387,65 +1640,133 @@ static int extract_program_exefs(
         return -1;
     }
     const char *st = (const char *)(exefs + 16 + n * 24);
-    static const char *const mods[3] = {"main", "subsdk0", "sdk"};
-    for (int mi = 0; mi < 3; mi++) {
-        int found = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            uint64_t off  = rd64(exefs + 16 + i * 24);
-            uint64_t sz   = rd64(exefs + 16 + i * 24 + 8);
-            uint32_t noff = rd32(exefs + 16 + i * 24 + 16);
-            if (noff >= st_sz || base + off + sz > pfs0_sz) continue;
-            const char *nm = st + noff;
-            size_t maxl = st_sz - noff;
-            if (strnlen(nm, maxl) == maxl) continue;
-            if (strcmp(nm, mods[mi]) == 0) {
-                found = 1;
-                if (apply_nso_sxmp_and_write(mods[mi], exefs + base + off, (size_t)sz, sxmp, mods_dir, err, err_cap) != 0) {
-                    free(exefs);
-                    return -1;
-                }
-                break;
+    int has_main = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t off  = rd64(exefs + 16 + i * 24);
+        uint64_t sz   = rd64(exefs + 16 + i * 24 + 8);
+        uint32_t noff = rd32(exefs + 16 + i * 24 + 16);
+        if (noff >= st_sz || base + off + sz > pfs0_sz) continue;
+        const char *nm = st + noff;
+        size_t maxl = st_sz - noff;
+        if (strnlen(nm, maxl) == maxl) continue;
+        if (strcmp(nm, "main") == 0) has_main = 1;
+        if (sz >= 4 && memcmp(exefs + base + off, "NSO0", 4) == 0) {
+            if (apply_nso_sxmp_and_write(nm, exefs + base + off, (size_t)sz, sxmp, mods_dir, err, err_cap) != 0) {
+                free(exefs);
+                return -1;
             }
-        }
-        if (!found) {
-            free(exefs);
-            set_err(err, err_cap, "Missing module '%s' in ExeFS.", mods[mi]);
-            return -1;
+        } else if (strcmp(nm, "main.npdm") == 0) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/main.npdm", mods_dir);
+            if (write_file_bytes(path, exefs + base + off, (size_t)sz, err, err_cap) != 0) {
+                free(exefs);
+                return -1;
+            }
         }
     }
     free(exefs);
+    if (!has_main) {
+        set_err(err, err_cap, "Missing 'main' module in ExeFS.");
+        return -1;
+    }
     return 0;
 }
 
-static int extract_program_romfs(
-    int nsp_fd,
-    const nca_prog_t *prog,
-    int program_index,
+static int extract_origins_romfs(
+    const nca_entry_t *base_prog,
+    const nca_entry_t *update_prog,
     const char *romfs_dir,
-    const char *stage_label,
     unsigned flags,
     const dm_extract_callbacks_t *cbs,
     char *err,
     size_t err_cap) {
-    const uint8_t *fs1 = prog->hdr + 0x600;
-    uint32_t sb = rd32(prog->hdr + 0x250);
-    uint32_t eb = rd32(prog->hdr + 0x254);
-    if (eb <= sb) {
-        set_err(err, err_cap, "Missing RomFS section (sec1) in NCA.");
+    const uint8_t *bfs1 = base_prog->hdr + 0x600;
+    uint32_t bsb = rd32(base_prog->hdr + 0x250);
+    uint32_t beb = rd32(base_prog->hdr + 0x254);
+    if (beb <= bsb) {
+        set_err(err, err_cap, "Missing RomFS section (sec1) in Base NCA.");
         return -1;
     }
-    uint8_t enc_type = fs1[0x04];
+    uint8_t benc = bfs1[0x04];
+    if (benc != 1 && benc != 3) {
+        set_err(err, err_cap, "Unsupported Base RomFS encryption (%u).", benc);
+        return -1;
+    }
+    romfs_src_t base_src;
+    if (romfs_src_init(&base_src, base_prog->fd, base_prog->file_off, (uint64_t)bsb * SECTOR_SIZE,
+                       bfs1, &base_prog->ctr_ctx, benc == 3 ? 1 : 0, NULL, err, err_cap) != 0) {
+        return -1;
+    }
+
+    if (update_prog && update_prog->found) {
+        const uint8_t *ufs1 = update_prog->hdr + 0x600;
+        uint32_t usb = rd32(update_prog->hdr + 0x250);
+        uint32_t ueb = rd32(update_prog->hdr + 0x254);
+        if (ueb > usb) {
+            uint8_t uenc = ufs1[0x04];
+            if (uenc == 4) {
+                romfs_src_t patch_src;
+                if (romfs_src_init(&patch_src, update_prog->fd, update_prog->file_off, (uint64_t)usb * SECTOR_SIZE,
+                                   ufs1, &update_prog->ctr_ctx, 2, &base_src, err, err_cap) != 0) {
+                    romfs_src_free(&base_src);
+                    return -1;
+                }
+                int rc = extract_romfs_tree(&patch_src, romfs_dir, 0, "Sonic Origins: RomFS (Base + Update)",
+                                            flags, cbs, NULL, NULL, err, err_cap);
+                romfs_src_free(&patch_src);
+                romfs_src_free(&base_src);
+                return rc;
+            } else if (uenc == 1 || uenc == 3) {
+                romfs_src_t full_upd;
+                if (romfs_src_init(&full_upd, update_prog->fd, update_prog->file_off, (uint64_t)usb * SECTOR_SIZE,
+                                   ufs1, &update_prog->ctr_ctx, uenc == 3 ? 1 : 0, NULL, err, err_cap) != 0) {
+                    romfs_src_free(&base_src);
+                    return -1;
+                }
+                int rc = extract_romfs_tree(&full_upd, romfs_dir, 0, "Sonic Origins: RomFS (Update)",
+                                            flags, cbs, NULL, NULL, err, err_cap);
+                romfs_src_free(&full_upd);
+                romfs_src_free(&base_src);
+                return rc;
+            }
+        }
+    }
+
+    int rc = extract_romfs_tree(&base_src, romfs_dir, 0, "Sonic Origins: RomFS", flags, cbs,
+                                NULL, NULL, err, err_cap);
+    romfs_src_free(&base_src);
+    return rc;
+}
+
+static int extract_dlc_romfs(
+    const nca_entry_t *dlc,
+    int dlc_index,
+    const char *aoc_dir,
+    unsigned flags,
+    const dm_extract_callbacks_t *cbs,
+    char *err,
+    size_t err_cap) {
+    // PublicData NCA stores RomFS in section 0 (0x400)
+    const uint8_t *fs0 = dlc->hdr + 0x400;
+    uint32_t sb = rd32(dlc->hdr + 0x240);
+    uint32_t eb = rd32(dlc->hdr + 0x244);
+    if (eb <= sb || fs0[0x02] != 0) {
+        set_err(err, err_cap, "Missing RomFS section in DLC %d NCA.", dlc_index);
+        return -1;
+    }
+    uint8_t enc_type = fs0[0x04];
     if (enc_type != 1 && enc_type != 3) {
-        set_err(err, err_cap, "Unsupported RomFS section encryption (%u).", enc_type);
+        set_err(err, err_cap, "Unsupported DLC %d encryption (%u).", dlc_index, enc_type);
         return -1;
     }
     romfs_src_t src;
-    if (romfs_src_init(&src, nsp_fd, prog->file_off, (uint64_t)sb * SECTOR_SIZE,
-                       fs1, &prog->ctr_ctx, enc_type == 3, err, err_cap) != 0) {
+    if (romfs_src_init(&src, dlc->fd, dlc->file_off, (uint64_t)sb * SECTOR_SIZE,
+                       fs0, &dlc->ctr_ctx, enc_type == 3 ? 1 : 0, NULL, err, err_cap) != 0) {
         return -1;
     }
-    int rc = extract_romfs_tree(&src, romfs_dir, program_index, stage_label, flags, cbs,
-                                NULL, NULL, err, err_cap);
+    char stage[64];
+    snprintf(stage, sizeof(stage), "Sonic Origins: DLC %d", dlc_index);
+    int rc = extract_romfs_tree(&src, aoc_dir, 0, stage, flags, cbs, NULL, NULL, err, err_cap);
     romfs_src_free(&src);
     return rc;
 }
@@ -1545,46 +1866,36 @@ static int open_container_table(
     return -1;
 }
 
-int dm_nsp_extract_ex(
-    int nsp_fd,
-    const uint8_t *keys_buf,
-    size_t keys_len,
-    const uint8_t *sxmp_buf,
-    size_t sxmp_len,
-    const char *out_dir,
-    unsigned flags,
-    const dm_extract_callbacks_t *cbs,
-    char *err_buf,
+#define MAX_DLC_NCAS 64
+
+typedef struct {
+    nca_entry_t base_prog;
+    nca_entry_t update_prog;
+    nca_entry_t dlcs[MAX_DLC_NCAS];
+    int dlc_indices[MAX_DLC_NCAS];
+    size_t num_dlcs;
+    tik_entry_t *tiks;
+    size_t ntiks;
+    size_t tiks_cap;
+    int saw_any_nca3;
+} origins_scan_t;
+
+static int scan_container_fd(
+    int fd,
+    const aes128_ctx_t *hk1,
+    const aes128_ctx_t *hk2,
+    origins_scan_t *scan,
+    char *err,
     size_t err_cap) {
-    if (err_buf && err_cap) err_buf[0] = '\0';
-    if (nsp_fd < 0 || !keys_buf || !keys_len || !out_dir || !*out_dir) {
-        set_err(err_buf, err_cap, "Invalid extraction arguments.");
-        return -1;
-    }
-
-    keyset_t ks;
-    if (parse_prod_keys(keys_buf, keys_len, &ks, err_buf, err_cap) != 0) return -1;
-
-    sxmp_table_t sxmp;
-    if (sxmp_load(sxmp_buf, sxmp_len, &sxmp, err_buf, err_cap) != 0) return -1;
-
+    if (fd < 0) return 0;
     uint8_t *tbl = NULL;
     uint32_t n_ents = 0, st_sz = 0, stride = 0;
     uint64_t pfs_data_base = 0;
-    if (open_container_table(nsp_fd, &tbl, &n_ents, &st_sz, &stride, &pfs_data_base, err_buf, err_cap) != 0) {
-        sxmp_free(&sxmp);
+    if (open_container_table(fd, &tbl, &n_ents, &st_sz, &stride, &pfs_data_base, err, err_cap) != 0) {
         return -1;
     }
     const char *st = (const char *)(tbl + (size_t)n_ents * stride);
 
-    tik_entry_t *tiks = calloc(n_ents, sizeof(tik_entry_t));
-    size_t ntiks = 0;
-    if (!tiks) {
-        free(tbl);
-        sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Out of memory for ticket list.");
-        return -1;
-    }
     for (uint32_t i = 0; i < n_ents; i++) {
         uint64_t off  = rd64(tbl + (size_t)i * stride);
         uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
@@ -1594,121 +1905,198 @@ int dm_nsp_extract_ex(
         size_t maxl = st_sz - noff;
         size_t nml = strnlen(nm, maxl);
         if (nml == maxl || nml < 4) continue;
+
         if (strcasecmp(nm + nml - 4, ".tik") == 0 && sz >= 0x2c0) {
             uint8_t t[0x2c0];
-            if (pread_all(nsp_fd, t, sizeof(t), pfs_data_base + off) == 0 && t[0x281] == 0) {
-                memcpy(tiks[ntiks].rights_id, t + 0x2a0, 16);
-                memcpy(tiks[ntiks].enc_title_key, t + 0x180, 16);
-                ntiks++;
+            if (pread_all(fd, t, sizeof(t), pfs_data_base + off) == 0 && t[0x281] == 0) {
+                if (scan->ntiks == scan->tiks_cap) {
+                    size_t ncap = scan->tiks_cap ? scan->tiks_cap * 2 : 32;
+                    tik_entry_t *nt = realloc(scan->tiks, ncap * sizeof(tik_entry_t));
+                    if (!nt) { free(tbl); set_err(err, err_cap, "Out of memory for tickets."); return -1; }
+                    scan->tiks = nt;
+                    scan->tiks_cap = ncap;
+                }
+                memcpy(scan->tiks[scan->ntiks].rights_id, t + 0x2a0, 16);
+                memcpy(scan->tiks[scan->ntiks].enc_title_key, t + 0x180, 16);
+                scan->ntiks++;
+            }
+        } else if (strcasecmp(nm + nml - 4, ".nca") == 0 && sz >= 0xC00) {
+            uint8_t enc_hdr[0xC00], hdr[0xC00];
+            if (pread_all(fd, enc_hdr, sizeof(enc_hdr), pfs_data_base + off) != 0) continue;
+            xts_decrypt_sectors(hk1, hk2, enc_hdr, hdr, 0xC00 / SECTOR_SIZE, 0);
+            if (memcmp(hdr + 0x200, "NCA3", 4) != 0) {
+                if (memcmp(hdr + 0x200, "NCA2", 4) == 0) {
+                    for (int s = 0; s < 4; s++) {
+                        xts_decrypt_sectors(hk1, hk2, enc_hdr + 0x400 + s * 0x200, hdr + 0x400 + s * 0x200, 1, 0);
+                    }
+                } else {
+                    continue;
+                }
+            }
+            scan->saw_any_nca3 = 1;
+            uint8_t ctype = hdr[0x205];
+            uint64_t tid = rd64(hdr + 0x210);
+
+            if (ctype == 0 && (tid == TITLE_ORIGINS_BASE || tid == TITLE_ORIGINS_UPDATE)) {
+                if (hdr[0x402] != 1) continue; // Expect sec0 PFS0 ExeFS
+                int is_patch = (hdr[0x602] == 0 && hdr[0x604] == 4) || (tid == TITLE_ORIGINS_UPDATE);
+                nca_entry_t *dst = is_patch ? &scan->update_prog : &scan->base_prog;
+                dst->found = 1;
+                dst->fd = fd;
+                dst->file_off = pfs_data_base + off;
+                dst->size = sz;
+                dst->tid = tid;
+                memcpy(dst->hdr, hdr, 0xC00);
+            } else if (ctype == 5 && (tid & ~0xFFFull) == TITLE_ORIGINS_DLC_BASE) {
+                int dlc_idx = (int)(tid & 0xFFFull);
+                if (dlc_idx <= 0) continue;
+                int slot = -1;
+                for (size_t di = 0; di < scan->num_dlcs; di++) {
+                    if (scan->dlc_indices[di] == dlc_idx) { slot = (int)di; break; }
+                }
+                if (slot < 0 && scan->num_dlcs < MAX_DLC_NCAS) {
+                    slot = (int)scan->num_dlcs++;
+                }
+                if (slot >= 0) {
+                    scan->dlc_indices[slot] = dlc_idx;
+                    scan->dlcs[slot].found = 1;
+                    scan->dlcs[slot].fd = fd;
+                    scan->dlcs[slot].file_off = pfs_data_base + off;
+                    scan->dlcs[slot].size = sz;
+                    scan->dlcs[slot].tid = tid;
+                    memcpy(scan->dlcs[slot].hdr, hdr, 0xC00);
+                }
             }
         }
+    }
+    free(tbl);
+    return 0;
+}
+
+int dm_origins_extract_ex(
+    int base_fd,
+    int update_fd,
+    const int *dlc_fds,
+    size_t dlc_count,
+    const uint8_t *keys_buf,
+    size_t keys_len,
+    const uint8_t *sxmp_buf,
+    size_t sxmp_len,
+    const char *out_dir,
+    unsigned flags,
+    const dm_extract_callbacks_t *cbs,
+    int *out_dlc_installed_count,
+    char *err_buf,
+    size_t err_cap) {
+    if (err_buf && err_cap) err_buf[0] = '\0';
+    if (out_dlc_installed_count) *out_dlc_installed_count = 0;
+
+    int dlc_only = (flags & DM_EXTRACT_DLC_ONLY) != 0;
+    if ((!dlc_only && base_fd < 0) || !keys_buf || !keys_len || !out_dir || !*out_dir) {
+        set_err(err_buf, err_cap, "Invalid extraction arguments.");
+        return -1;
+    }
+
+    keyset_t ks;
+    if (parse_prod_keys(keys_buf, keys_len, &ks, err_buf, err_cap) != 0) return -1;
+
+    sxmp_table_t sxmp;
+    memset(&sxmp, 0, sizeof(sxmp));
+    if (sxmp_buf && sxmp_len > 0) {
+        if (sxmp_load(sxmp_buf, sxmp_len, &sxmp, err_buf, err_cap) != 0) return -1;
     }
 
     aes128_ctx_t hk1, hk2;
     aes128_init(&hk1, ks.header_key);
     aes128_init(&hk2, ks.header_key + 16);
 
-    nca_prog_t progs[2];
-    memset(progs, 0, sizeof(progs));
-    int saw_any_nca3 = 0;
+    origins_scan_t scan;
+    memset(&scan, 0, sizeof(scan));
 
-    for (uint32_t i = 0; i < n_ents; i++) {
-        uint64_t off  = rd64(tbl + (size_t)i * stride);
-        uint64_t sz   = rd64(tbl + (size_t)i * stride + 8);
-        uint32_t noff = rd32(tbl + (size_t)i * stride + 16);
-        if (noff >= st_sz || sz < 0xC00) continue;
-        const char *nm = st + noff;
-        size_t maxl = st_sz - noff;
-        size_t nml = strnlen(nm, maxl);
-        if (nml == maxl || nml < 4 || strcasecmp(nm + nml - 4, ".nca") != 0) continue;
-
-        uint8_t enc_hdr[0xC00], hdr[0xC00];
-        if (pread_all(nsp_fd, enc_hdr, sizeof(enc_hdr), pfs_data_base + off) != 0) continue;
-        xts_decrypt_sectors(&hk1, &hk2, enc_hdr, hdr, 0xC00 / SECTOR_SIZE, 0);
-        if (memcmp(hdr + 0x200, "NCA3", 4) != 0) {
-            if (memcmp(hdr + 0x200, "NCA2", 4) == 0) {
-                for (int s = 0; s < 4; s++) {
-                    xts_decrypt_sectors(&hk1, &hk2, enc_hdr + 0x400 + s * 0x200, hdr + 0x400 + s * 0x200, 1, 0);
-                }
-            } else {
-                continue;
+    if (!dlc_only && scan_container_fd(base_fd, &hk1, &hk2, &scan, err_buf, err_cap) != 0) {
+        free(scan.tiks); sxmp_free(&sxmp); return -1;
+    }
+    if (!dlc_only && update_fd >= 0 && scan_container_fd(update_fd, &hk1, &hk2, &scan, err_buf, err_cap) != 0) {
+        free(scan.tiks); sxmp_free(&sxmp); return -1;
+    }
+    for (size_t i = 0; i < dlc_count; i++) {
+        if (dlc_fds && dlc_fds[i] >= 0) {
+            if (scan_container_fd(dlc_fds[i], &hk1, &hk2, &scan, err_buf, err_cap) != 0) {
+                free(scan.tiks); sxmp_free(&sxmp); return -1;
             }
         }
-        saw_any_nca3 = 1;
-        if (hdr[0x205] != 0) continue; // ContentType Program only
-        uint64_t tid = rd64(hdr + 0x210);
-        int pidx = (tid == TITLE_SHADOW) ? 0 : (tid == TITLE_SONIC) ? 1 : -1;
-        if (pidx < 0) continue;
-        // Skip update BKTR patch NCAs (sec1 fs_type==0 && enc==4)
-        if (hdr[0x602] == 0 && hdr[0x604] == 4) continue;
-        if (hdr[0x402] != 1) continue; // Expect sec0 PFS0 ExeFS
-
-        progs[pidx].found = 1;
-        progs[pidx].file_off = pfs_data_base + off;
-        progs[pidx].size = sz;
-        memcpy(progs[pidx].hdr, hdr, 0xC00);
     }
 
-    free(tbl);
-    if (!saw_any_nca3) {
-        free(tiks);
-        sxmp_free(&sxmp);
-        set_err(err_buf, err_cap, "Failed to decrypt NCA headers in NSP/XCI. Check header_key in prod.keys.");
-        return -1;
-    }
-    if (!progs[0].found || !progs[1].found) {
-        free(tiks);
-        sxmp_free(&sxmp);
-        set_err(err_buf, err_cap,
-                "Missing Sonic X Shadow Generations Program NCA(s) in NSP/XCI (%s%s%s).",
-                progs[0].found ? "" : "Shadow 01005ea01c0fc000",
-                (!progs[0].found && !progs[1].found) ? " and " : "",
-                progs[1].found ? "" : "Sonic 01005ea01c0fc001");
+    if (!scan.saw_any_nca3) {
+        free(scan.tiks); sxmp_free(&sxmp);
+        set_err(err_buf, err_cap, "Failed to decrypt NCA headers. Check header_key in prod.keys.");
         return -1;
     }
 
-    for (int p = 0; p < 2; p++) {
-        if (decrypt_nca_ctr_key(progs[p].hdr, &ks, tiks, ntiks, &progs[p].ctr_ctx, err_buf, err_cap) != 0) {
-            free(tiks);
+    if (!dlc_only && !scan.base_prog.found) {
+        free(scan.tiks); sxmp_free(&sxmp);
+        set_err(err_buf, err_cap, "Missing Sonic Origins Base Program NCA (01009fb016286000).");
+        return -1;
+    }
+
+    if (scan.base_prog.found &&
+        decrypt_nca_ctr_key(scan.base_prog.hdr, &ks, scan.tiks, scan.ntiks, &scan.base_prog.ctr_ctx, err_buf, err_cap) != 0) {
+        free(scan.tiks); sxmp_free(&sxmp); return -1;
+    }
+    if (scan.update_prog.found &&
+        decrypt_nca_ctr_key(scan.update_prog.hdr, &ks, scan.tiks, scan.ntiks, &scan.update_prog.ctr_ctx, err_buf, err_cap) != 0) {
+        free(scan.tiks); sxmp_free(&sxmp); return -1;
+    }
+    for (size_t di = 0; di < scan.num_dlcs; di++) {
+        if (decrypt_nca_ctr_key(scan.dlcs[di].hdr, &ks, scan.tiks, scan.ntiks, &scan.dlcs[di].ctr_ctx, err_buf, err_cap) != 0) {
+            free(scan.tiks); sxmp_free(&sxmp); return -1;
+        }
+    }
+    free(scan.tiks);
+    scan.tiks = NULL;
+
+    char pdir[1024];
+    if (!dlc_only) {
+        // Phase 1: ExeFS (Update replaces Base ExeFS when present)
+        if (cbs && cbs->progress_cb) {
+            cbs->progress_cb(cbs->progress_ctx,
+                             scan.update_prog.found ? "Extracting ExeFS (Update)..." : "Extracting ExeFS (Base)...",
+                             0, 1, 0, 3);
+        }
+        const nca_entry_t *exefs_prog = scan.update_prog.found ? &scan.update_prog : &scan.base_prog;
+        snprintf(pdir, sizeof(pdir), "%s/mods", out_dir);
+        if (extract_program_exefs(exefs_prog, &sxmp, pdir, err_buf, err_cap) != 0) {
             sxmp_free(&sxmp);
             return -1;
         }
     }
-    free(tiks);
-
-    // Phase 1: ExeFS + SXMP patching for both games FIRST (fail-fast in <1s on key/version mismatch)
-    if (cbs && cbs->progress_cb) {
-        cbs->progress_cb(cbs->progress_ctx, "Patching ExeFS (Shadow + Sonic)...", 0, 1, 0, 6);
-    }
-    char pdir[1024];
-    snprintf(pdir, sizeof(pdir), "%s/mods", out_dir);
-    if (extract_program_exefs(nsp_fd, &progs[0], &sxmp, pdir, err_buf, err_cap) != 0) {
-        sxmp_free(&sxmp);
-        return -1;
-    }
-    snprintf(pdir, sizeof(pdir), "%s/program1/mods", out_dir);
-    if (extract_program_exefs(nsp_fd, &progs[1], &sxmp, pdir, err_buf, err_cap) != 0) {
-        sxmp_free(&sxmp);
-        return -1;
-    }
     sxmp_free(&sxmp);
 
-    if (flags & DM_EXTRACT_EXEFS_ONLY) return 0;
+    if (!dlc_only && !(flags & DM_EXTRACT_EXEFS_ONLY)) {
+        // Phase 2: RomFS (Base + optional BKTR Update layer)
+        snprintf(pdir, sizeof(pdir), "%s/RomFS", out_dir);
+        if (extract_origins_romfs(&scan.base_prog, scan.update_prog.found ? &scan.update_prog : NULL,
+                                  pdir, flags, cbs, err_buf, err_cap) != 0) {
+            return -1;
+        }
+    }
 
-    // Phase 2: RomFS extraction for Program 0 (Shadow) & Program 1 (Sonic)
-    snprintf(pdir, sizeof(pdir), "%s/RomFS", out_dir);
-    if (extract_program_romfs(nsp_fd, &progs[0], 0, pdir, "Shadow Generations: RomFS", flags, cbs, err_buf, err_cap) != 0) {
-        return -1;
+    // Phase 3: DLCs (PublicData -> <out_dir>/aoc/<index>/)
+    for (size_t di = 0; di < scan.num_dlcs; di++) {
+        snprintf(pdir, sizeof(pdir), "%s/aoc/%d", out_dir, scan.dlc_indices[di]);
+        if (extract_dlc_romfs(&scan.dlcs[di], scan.dlc_indices[di], pdir, flags, cbs, err_buf, err_cap) != 0) {
+            return -1;
+        }
     }
-    snprintf(pdir, sizeof(pdir), "%s/program1/RomFS", out_dir);
-    if (extract_program_romfs(nsp_fd, &progs[1], 1, pdir, "Sonic Generations: RomFS", flags, cbs, err_buf, err_cap) != 0) {
-        return -1;
-    }
+    if (out_dlc_installed_count) *out_dlc_installed_count = (int)scan.num_dlcs;
     return 0;
 }
 
-int dm_nsp_extract(
-    int nsp_fd,
+int dm_origins_extract(
+    int base_fd,
+    int update_fd,
+    const int *dlc_fds,
+    size_t dlc_count,
     const uint8_t *keys_buf,
     size_t keys_len,
     const uint8_t *sxmp_buf,
@@ -1717,6 +2105,7 @@ int dm_nsp_extract(
     unsigned flags,
     dm_extract_progress_fn cb,
     void *cb_ctx,
+    int *out_dlc_installed_count,
     char *err_buf,
     size_t err_cap) {
     dm_extract_callbacks_t cbs = {
@@ -1725,5 +2114,8 @@ int dm_nsp_extract(
         .file_hash_cb = NULL,
         .file_hash_ctx = NULL,
     };
-    return dm_nsp_extract_ex(nsp_fd, keys_buf, keys_len, sxmp_buf, sxmp_len, out_dir, flags, &cbs, err_buf, err_cap);
+    return dm_origins_extract_ex(
+        base_fd, update_fd, dlc_fds, dlc_count,
+        keys_buf, keys_len, sxmp_buf, sxmp_len,
+        out_dir, flags, &cbs, out_dlc_installed_count, err_buf, err_cap);
 }
