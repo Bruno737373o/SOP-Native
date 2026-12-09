@@ -17,3 +17,5 @@ mem_stack	0x10000000
 app_pool	0x80000000
 package	v0
 shader_versions	v0
+romfs_marker	Data.rsdk
+build	v0	1.00	main=00000000000000000000000000000000
