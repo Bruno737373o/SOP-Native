@@ -1,0 +1,44 @@
+name: Build SonicOrigins-Native APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build libdmhost.so + adrenotools
+        run: |
+          python3 nxnative/dm/android/build.py \
+            --game 01009FB016286000 \
+            --ndk "$ANDROID_NDK_LATEST_HOME" \
+            --release --adrenotools \
+            --out .work/origins-release \
+            --jobs 4
+
+      - name: Pack SonicOrigins-Native.apk
+        run: |
+          mkdir -p "$HOME/.config/nx2android" .work/final-artifacts
+          python3 nxnative/dm/android/tools/pack_origins_apk.py \
+            --libdmhost .work/origins-release/libdmhost.so \
+            --adrenotools-dir .work/origins-release \
+            --ndk "$ANDROID_NDK_LATEST_HOME" \
+            --sdk-root "$ANDROID_HOME" \
+            --version-code "${{ github.run_number }}" \
+            --out .work/final-artifacts/SonicOrigins-Native.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SonicOrigins-Native-APK
+          path: .work/final-artifacts/SonicOrigins-Native.apk
