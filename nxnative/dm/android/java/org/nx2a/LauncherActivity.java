@@ -89,14 +89,18 @@ public final class LauncherActivity extends Activity {
 
     static boolean isDataReady(File dir) {
         if (dir == null || new File(dir, MARKER_UNPACKING).exists()) return false;
-        File romfs = new File(dir, "RomFS");
-        if (!romfs.isDirectory()) return false;
-        File mods = new File(dir, "mods");
-        if (!mods.isDirectory()) return false;
-        boolean hasMain = new File(mods, "main.patched.bin").isFile()
-                || new File(mods, "main.bin").isFile()
-                || new File(mods, "main").isFile();
-        return hasMain;
+        if (!new File(dir, "RomFS").isDirectory()) return false;
+        final String[] required = {
+            "mods/main.patched.bin",
+            "mods/main.fixups.tsv",
+            "mods/subsdk0.patched.bin",
+            "mods/sdk.patched.bin",
+        };
+        for (String rel : required) {
+            File f = new File(dir, rel);
+            if (!f.isFile() || f.length() <= 0L) return false;
+        }
+        return true;
     }
 
     private void launchGame() {
