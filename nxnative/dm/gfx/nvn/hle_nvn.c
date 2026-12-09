@@ -105,7 +105,7 @@ static void nvn_prof_install(void) {
     LOG("[nvn] DM_NVN_PROF: timing wrappers on every implemented function");
 }
 static void *nvn_lookup(const char *name) {
-    nvn_init_slots(); nvn_prof_install();
+    nvn_init_slots(); g_log = getenv("DM_NVN_LOG") != NULL; nvn_prof_install();
     for (unsigned i = 0; i < NVN_NFUNC; i++)
         if (!strcmp(nvn_names[i], name)) return nvn_thunk[i];
     LOG("[RED] NVN address lookup of an unknown name: %s", name ? name : "(null)");
