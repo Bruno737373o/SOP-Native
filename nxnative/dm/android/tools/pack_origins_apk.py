@@ -108,9 +108,9 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
 
-    for p in (args.libdmhost, args.key):
-        if not p.is_file():
-            raise SystemExit(f"Missing required input: {p}")
+    if not args.libdmhost.is_file():
+        raise SystemExit(f"Missing required input: {args.libdmhost}")
+    args.key.parent.mkdir(parents=True, exist_ok=True)
 
     extra_sos: list[Path] = []
     if args.driver and args.driver.is_file():
