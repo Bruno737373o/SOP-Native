@@ -22,24 +22,33 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Install Android NDK r27c (27.2.12479018)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
       - name: Install Python dependencies
         run: |
           pip install -r requirements.txt
           pip install gdown pycryptodome
 
-      - name: Install Android NDK r27c (27.2.12479018)
-        run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" >/dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_LATEST_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-
-      - name: Download NSP(s) and prod.keys from Google Drive
+      - name: Download NSP(s) and prod.keys from Google Drive (Secrets)
+        env:
+          GDRIVE_KEYS_ID: ${{ secrets.GDRIVE_KEYS_ID }}
+          GDRIVE_BASE_ID: ${{ secrets.GDRIVE_BASE_ID }}
+          GDRIVE_UPDATE_ID: ${{ secrets.GDRIVE_UPDATE_ID }}
         run: |
           mkdir -p .work/game_dump
-          # Ajuste qual ID corresponde a cada arquivo, se necessario:
-          gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
-          gdown "1_ijg2U1ttZhUW5J66GAiScb78JguC0q4" -O .work/game_dump/base.nsp
-          gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O .work/game_dump/update.nsp
+          if [ -z "$GDRIVE_KEYS_ID" ] || [ -z "$GDRIVE_BASE_ID" ]; then
+            echo "ERROR: Configure GDRIVE_KEYS_ID and GDRIVE_BASE_ID in Repository Secrets."
+            exit 1
+          fi
+          gdown "$GDRIVE_KEYS_ID" -O .work/prod.keys
+          gdown "$GDRIVE_BASE_ID" -O .work/game_dump/base.nsp
+          if [ -n "$GDRIVE_UPDATE_ID" ]; then
+            gdown "$GDRIVE_UPDATE_ID" -O .work/game_dump/update.nsp
+          fi
+          ls -lh .work/prod.keys .work/game_dump/
 
       - name: Run porter pipeline (rewrite NSOs + translate shaders)
         run: |
@@ -51,19 +60,15 @@ jobs:
       - name: Generate origins_mods.bin (SXMP)
         run: |
           BUILD_DIR=".work/game_dump/01009FB016286000_build"
-          PATCHED_DIR=$(ls -d "$BUILD_DIR"/android/patched_*/ | sed 's:/$::' | sort -V | tail -n 1)
-          VER=$(basename "$PATCHED_DIR" | sed 's/^patched_//')
-          EXEFS_DIR="$BUILD_DIR/extract/$VER/ExeFS"
           python3 nxnative/dm/android/tools/make_origins_modpatch.py \
-            --exefs "$EXEFS_DIR" \
-            --mods "$PATCHED_DIR" \
+            --build-dir "$BUILD_DIR" \
             --out .work/origins_mods.bin
 
       - name: Build libdmhost.so + adrenotools
         run: |
           python3 nxnative/dm/android/build.py \
             --game 01009FB016286000 \
-            --ndk "$ANDROID_NDK_LATEST_HOME" \
+            --ndk "$ANDROID_NDK_HOME" \
             --release --adrenotools \
             --out .work/origins-release \
             --jobs 4
@@ -78,7 +83,7 @@ jobs:
             --mods .work/origins_mods.bin \
             --shaders "$BUILD_DIR/android/shaders.dmsv" \
             --icons-dir "$BUILD_DIR/android" \
-            --ndk "$ANDROID_NDK_LATEST_HOME" \
+            --ndk "$ANDROID_NDK_HOME" \
             --sdk-root "$ANDROID_HOME" \
             --version-code "${{ github.run_number }}" \
             --out .work/final-artifacts/SonicOrigins-Native.apk
