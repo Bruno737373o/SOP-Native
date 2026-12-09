@@ -713,7 +713,24 @@ static int apply_nso_sxmp_and_write(
     const uint8_t *build_id = nso + 0x40;
     const sxmp_mod_t *m = (sxmp && sxmp->num_mods > 0) ? sxmp_find(sxmp, build_id) : NULL;
     if (!m) {
-        // No SXMP patch for this build_id (e.g. unpatched base or Switch Update):
+        int is_required = (strcmp(mod_name, "main") == 0 ||
+                           strcmp(mod_name, "subsdk0") == 0 ||
+                           strcmp(mod_name, "sdk") == 0);
+        if (is_required) {
+            if (!sxmp || sxmp->num_mods == 0) {
+                set_err(err, err_cap,
+                        "Missing embedded origins_mods.bin in APK (cannot patch %s).",
+                        mod_name);
+            } else {
+                set_err(err, err_cap,
+                        "Unsupported game version in NSP: module '%s' (build_id %02x%02x%02x%02x%02x%02x%02x%02x) does not match origins_mods.bin.",
+                        mod_name,
+                        build_id[0], build_id[1], build_id[2], build_id[3],
+                        build_id[4], build_id[5], build_id[6], build_id[7]);
+            }
+            return -1;
+        }
+        // Optional/unpatched NSO (e.g. rtld):
         // decompress NSO0 segments into <mods_dir>/<mod_name>.bin
         uint32_t out_sz = 0;
         for (int i = 0; i < 3; i++) {
