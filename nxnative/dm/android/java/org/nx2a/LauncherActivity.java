@@ -1,6 +1,7 @@
 package org.nx2a;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -26,22 +27,40 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 
-/** First-run NSP/XCI + prod.keys setup launcher; forwards straight to GameActivity once unpacked. */
+/**
+ * First-run & incremental Update/DLC setup launcher for Sonic Origins (01009FB016286000).
+ * Supports Base NSP/XCI + prod.keys + optional Update NSP (BKTR) + optional multiple DLC NSPs (AoC).
+ */
 public final class LauncherActivity extends Activity {
-    private static final int REQ_PICK_NSP = 1001;
+    private static final int REQ_PICK_BASE = 1001;
     private static final int REQ_PICK_KEYS = 1002;
-    private static final String MARKER_UNPACKING = ".sxsg_unpacking";
-    private static final long REQUIRED_TOTAL_BYTES = 20_000_000_000L;
+    private static final int REQ_PICK_UPDATE = 1003;
+    private static final int REQ_PICK_DLCS = 1004;
 
-    private Uri nspUri;
+    private static final String MARKER_UNPACKING = ".origins_unpacking";
+    private static final long REQUIRED_TOTAL_BYTES = 6_000_000_000L; // ~6 GB for Base + Update + DLCs
+
+    private Uri baseUri;
+    private Uri updateUri;
+    private final List<Uri> dlcUris = new ArrayList<>();
     private Uri keysUri;
     private volatile boolean running;
+    private boolean baseAlreadyReady;
 
-    private Button pickNspBtn;
+    private Button pickBaseBtn;
+    private Button pickUpdateBtn;
+    private Button pickDlcBtn;
+    private Button clearDlcBtn;
     private Button pickKeysBtn;
     private Button unpackBtn;
-    private TextView nspLabel;
+    private Button launchExistingBtn;
+
+    private TextView baseLabel;
+    private TextView updateLabel;
+    private TextView dlcLabel;
     private TextView keysLabel;
     private ProgressBar progressBar;
     private TextView progressLabel;
@@ -54,7 +73,9 @@ public final class LauncherActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
 
         File root = dataRoot();
-        if (isDataReady(root)) {
+        baseAlreadyReady = isDataReady(root);
+        boolean manageMode = getIntent() != null && getIntent().getBooleanExtra("manage_content", false);
+        if (baseAlreadyReady && !manageMode) {
             launchGame();
             return;
         }
@@ -68,23 +89,14 @@ public final class LauncherActivity extends Activity {
 
     static boolean isDataReady(File dir) {
         if (dir == null || new File(dir, MARKER_UNPACKING).exists()) return false;
-        final String[] required = {
-            "RomFS/raw/NeedleShader.pac",
-            "mods/main.patched.bin",
-            "mods/subsdk0.patched.bin",
-            "mods/sdk.patched.bin",
-            "shaders.dmsv",
-            "program1/RomFS/raw/#ActionCommon.ar.00",
-            "program1/mods/main.patched.bin",
-            "program1/mods/subsdk0.patched.bin",
-            "program1/mods/sdk.patched.bin",
-            "program1/shaders.dmsv",
-        };
-        for (String rel : required) {
-            File f = new File(dir, rel);
-            if (!f.isFile() || f.length() <= 0L) return false;
-        }
-        return true;
+        File romfs = new File(dir, "RomFS");
+        if (!romfs.isDirectory()) return false;
+        File mods = new File(dir, "mods");
+        if (!mods.isDirectory()) return false;
+        boolean hasMain = new File(mods, "main.patched.bin").isFile()
+                || new File(mods, "main.bin").isFile()
+                || new File(mods, "main").isFile();
+        return hasMain;
     }
 
     private void launchGame() {
@@ -105,14 +117,27 @@ public final class LauncherActivity extends Activity {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(bgColor);
         bg.setCornerRadius(dp(10));
         b.setBackground(bg);
-        b.setPadding(dp(18), dp(11), dp(18), dp(11));
+        b.setPadding(dp(16), dp(10), dp(16), dp(10));
         return b;
+    }
+
+    private LinearLayout makeRow(Button btn, TextView label, int bottomPadDp) {
+        LinearLayout r = new LinearLayout(this);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(0, 0, 0, dp(bottomPadDp));
+        label.setTextColor(0xFFC5D0E0);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        label.setPadding(dp(14), 0, 0, 0);
+        r.addView(btn);
+        r.addView(label, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return r;
     }
 
     private void buildUi() {
@@ -123,7 +148,7 @@ public final class LauncherActivity extends Activity {
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
         outer.setGravity(Gravity.CENTER);
-        outer.setPadding(dp(28), dp(20), dp(28), dp(20));
+        outer.setPadding(dp(24), dp(18), dp(24), dp(18));
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -132,61 +157,84 @@ public final class LauncherActivity extends Activity {
         cardBg.setCornerRadius(dp(16));
         cardBg.setStroke(dp(1), 0xFF2B3447);
         card.setBackground(cardBg);
-        card.setPadding(dp(24), dp(20), dp(24), dp(20));
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(dp(540), LinearLayout.LayoutParams.WRAP_CONTENT);
+        card.setPadding(dp(22), dp(18), dp(22), dp(18));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(dp(580), LinearLayout.LayoutParams.WRAP_CONTENT);
         card.setLayoutParams(cardLp);
 
         TextView title = new TextView(this);
-        title.setText("Sonic X Shadow Generations");
+        title.setText("Sonic Origins");
         title.setTextColor(Color.WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("First launch: select your .nsp or .xci game dump and prod.keys");
+        subtitle.setText(baseAlreadyReady
+                ? "Add DLCs or apply a Base + Update NSP dump and prod.keys"
+                : "Select your Base NSP/XCI, prod.keys, and optional Update / DLC NSPs");
         subtitle.setTextColor(0xFF9AA7BD);
         subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         subtitle.setPadding(0, dp(4), 0, dp(14));
         card.addView(subtitle);
 
-        // Row 1: Select NSP
-        LinearLayout r1 = new LinearLayout(this);
-        r1.setOrientation(LinearLayout.HORIZONTAL);
-        r1.setGravity(Gravity.CENTER_VERTICAL);
-        pickNspBtn = makeButton("Select NSP / XCI", 0xFF28354A);
-        pickNspBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { openPicker(REQ_PICK_NSP); }
+        // Row 1: Base NSP/XCI
+        pickBaseBtn = makeButton("Base NSP / XCI", 0xFF28354A);
+        pickBaseBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openPicker(REQ_PICK_BASE, false); }
         });
-        nspLabel = new TextView(this);
-        nspLabel.setText("No file selected");
-        nspLabel.setTextColor(0xFFC5D0E0);
-        nspLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        nspLabel.setPadding(dp(14), 0, 0, 0);
-        r1.addView(pickNspBtn);
-        r1.addView(nspLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        card.addView(r1);
+        baseLabel = new TextView(this);
+        baseLabel.setText(baseAlreadyReady ? "Already installed (optional unless applying Update)" : "No file selected (required)");
+        card.addView(makeRow(pickBaseBtn, baseLabel, 10));
 
-        // Row 2: Select prod.keys
-        LinearLayout r2 = new LinearLayout(this);
-        r2.setOrientation(LinearLayout.HORIZONTAL);
-        r2.setGravity(Gravity.CENTER_VERTICAL);
-        r2.setPadding(0, dp(10), 0, dp(14));
+        // Row 2: Update NSP (optional)
+        pickUpdateBtn = makeButton("Update NSP (Opt.)", 0xFF28354A);
+        pickUpdateBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openPicker(REQ_PICK_UPDATE, false); }
+        });
+        updateLabel = new TextView(this);
+        updateLabel.setText("None (v1.00 base)");
+        card.addView(makeRow(pickUpdateBtn, updateLabel, 10));
+
+        // Row 3: DLC NSPs (optional multi-select)
+        LinearLayout dlcRow = new LinearLayout(this);
+        dlcRow.setOrientation(LinearLayout.HORIZONTAL);
+        dlcRow.setGravity(Gravity.CENTER_VERTICAL);
+        dlcRow.setPadding(0, 0, 0, dp(10));
+        pickDlcBtn = makeButton("Add DLC NSPs (Opt.)", 0xFF28354A);
+        pickDlcBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openPicker(REQ_PICK_DLCS, true); }
+        });
+        clearDlcBtn = makeButton("Clear", 0xFF3A2830);
+        clearDlcBtn.setVisibility(View.GONE);
+        clearDlcBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (running) return;
+                dlcUris.clear();
+                updateDlcLabel();
+                updateButtons();
+            }
+        });
+        dlcLabel = new TextView(this);
+        dlcLabel.setText(existingDlcSummary());
+        dlcLabel.setTextColor(0xFFC5D0E0);
+        dlcLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        dlcLabel.setPadding(dp(14), 0, dp(8), 0);
+        dlcRow.addView(pickDlcBtn);
+        dlcRow.addView(dlcLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        dlcRow.addView(clearDlcBtn);
+        card.addView(dlcRow);
+
+        // Row 4: prod.keys
         pickKeysBtn = makeButton("Select prod.keys", 0xFF28354A);
         pickKeysBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { openPicker(REQ_PICK_KEYS); }
+            @Override public void onClick(View v) { openPicker(REQ_PICK_KEYS, false); }
         });
         keysLabel = new TextView(this);
-        keysLabel.setText("No file selected");
-        keysLabel.setTextColor(0xFFC5D0E0);
-        keysLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        keysLabel.setPadding(dp(14), 0, 0, 0);
-        r2.addView(pickKeysBtn);
-        r2.addView(keysLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        card.addView(r2);
+        keysLabel.setText("No file selected (required)");
+        card.addView(makeRow(pickKeysBtn, keysLabel, 14));
 
-        // Action button: Unpack
-        unpackBtn = makeButton("Unpack", 0xFF1E78FF);
+        // Action button: Unpack / Install
+        unpackBtn = makeButton(baseAlreadyReady ? "Install Update / DLCs" : "Unpack & Launch", 0xFF1E78FF);
         unpackBtn.setEnabled(false);
         unpackBtn.setAlpha(0.45f);
         unpackBtn.setOnClickListener(new View.OnClickListener() {
@@ -194,6 +242,19 @@ public final class LauncherActivity extends Activity {
         });
         card.addView(unpackBtn, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        if (baseAlreadyReady) {
+            launchExistingBtn = makeButton("Launch Installed Game", 0xFF2A6F4E);
+            launchExistingBtn.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    if (!running) launchGame();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(8);
+            card.addView(launchExistingBtn, lp);
+        }
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(1000);
@@ -221,28 +282,75 @@ public final class LauncherActivity extends Activity {
         outer.addView(card);
         scroll.addView(outer);
         setContentView(scroll);
+        updateButtons();
     }
 
-    private void openPicker(int requestCode) {
+    private String existingDlcSummary() {
+        File aoc = new File(dataRoot(), "aoc");
+        File[] kids = aoc.listFiles();
+        int count = 0;
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory()) count++;
+            }
+        }
+        return count > 0 ? String.format("Installed: %d DLC(s) (pick more to add)", count) : "None selected";
+    }
+
+    private void updateDlcLabel() {
+        if (dlcUris.isEmpty()) {
+            dlcLabel.setText(existingDlcSummary());
+            clearDlcBtn.setVisibility(View.GONE);
+        } else if (dlcUris.size() == 1) {
+            dlcLabel.setText(displayName(dlcUris.get(0)));
+            clearDlcBtn.setVisibility(View.VISIBLE);
+        } else {
+            dlcLabel.setText(String.format("%d DLC file(s) selected", dlcUris.size()));
+            clearDlcBtn.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void openPicker(int requestCode, boolean allowMultiple) {
         if (running) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
+        if (allowMultiple) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
         startActivityForResult(intent, requestCode);
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
-        String name = displayName(uri);
-        if (requestCode == REQ_PICK_NSP) {
-            nspUri = uri;
-            nspLabel.setText(name);
-        } else if (requestCode == REQ_PICK_KEYS) {
-            keysUri = uri;
-            keysLabel.setText(name);
+        if (resultCode != RESULT_OK || data == null) return;
+
+        if (requestCode == REQ_PICK_DLCS) {
+            ClipData clip = data.getClipData();
+            if (clip != null && clip.getItemCount() > 0) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null && !dlcUris.contains(u)) dlcUris.add(u);
+                }
+            } else if (data.getData() != null) {
+                Uri u = data.getData();
+                if (!dlcUris.contains(u)) dlcUris.add(u);
+            }
+            updateDlcLabel();
+        } else if (data.getData() != null) {
+            Uri uri = data.getData();
+            String name = displayName(uri);
+            if (requestCode == REQ_PICK_BASE) {
+                baseUri = uri;
+                baseLabel.setText(name);
+            } else if (requestCode == REQ_PICK_UPDATE) {
+                updateUri = uri;
+                updateLabel.setText(name);
+            } else if (requestCode == REQ_PICK_KEYS) {
+                keysUri = uri;
+                keysLabel.setText(name);
+            }
         }
         errorLabel.setVisibility(View.GONE);
         updateButtons();
@@ -269,15 +377,23 @@ public final class LauncherActivity extends Activity {
         if (size > 0) {
             double gb = size / (1024.0 * 1024.0 * 1024.0);
             if (gb >= 0.1) return String.format("%s (%.2f GB)", name, gb);
+            double mb = size / (1024.0 * 1024.0);
+            if (mb >= 0.1) return String.format("%s (%.1f MB)", name, mb);
             return String.format("%s (%.1f KB)", name, size / 1024.0);
         }
         return name;
     }
 
     private void updateButtons() {
-        boolean ready = !running && nspUri != null && keysUri != null;
-        pickNspBtn.setEnabled(!running);
+        boolean dlcOnlyReady = baseAlreadyReady && baseUri == null && updateUri == null && !dlcUris.isEmpty() && keysUri != null;
+        boolean fullReady = baseUri != null && keysUri != null;
+        boolean ready = !running && (fullReady || dlcOnlyReady);
+        pickBaseBtn.setEnabled(!running);
+        pickUpdateBtn.setEnabled(!running);
+        pickDlcBtn.setEnabled(!running);
+        clearDlcBtn.setEnabled(!running);
         pickKeysBtn.setEnabled(!running);
+        if (launchExistingBtn != null) launchExistingBtn.setEnabled(!running);
         unpackBtn.setEnabled(ready);
         unpackBtn.setAlpha(ready ? 1.0f : 0.45f);
     }
@@ -294,26 +410,29 @@ public final class LauncherActivity extends Activity {
     }
 
     private void startUnpack() {
-        if (running || nspUri == null || keysUri == null) return;
+        final boolean dlcOnly = (baseAlreadyReady && baseUri == null && updateUri == null && !dlcUris.isEmpty());
+        if (running || keysUri == null || (!dlcOnly && baseUri == null)) return;
+
         final File root = dataRoot();
         root.mkdirs();
 
-        // Check available space (accounting for any files already unpacked from a prior partial run)
-        try {
-            StatFs sf = new StatFs(root.getAbsolutePath());
-            long avail = sf.getAvailableBytes();
-            long existing = folderSize(new File(root, "RomFS"))
-                    + folderSize(new File(root, "mods"))
-                    + folderSize(new File(root, "program1"))
-                    + folderSize(new File(root, "shaders.dmsv"));
-            if (avail + existing < REQUIRED_TOTAL_BYTES) {
-                showError(String.format(
-                        "Not enough free space: %.1f GB available, about %.1f GB required.",
-                        avail / (1024.0 * 1024.0 * 1024.0),
-                        (REQUIRED_TOTAL_BYTES - existing) / (1024.0 * 1024.0 * 1024.0)));
-                return;
+        if (!dlcOnly) {
+            try {
+                StatFs sf = new StatFs(root.getAbsolutePath());
+                long avail = sf.getAvailableBytes();
+                long existing = folderSize(new File(root, "RomFS"))
+                        + folderSize(new File(root, "mods"))
+                        + folderSize(new File(root, "aoc"))
+                        + folderSize(new File(root, "shaders.dmsv"));
+                if (avail + existing < REQUIRED_TOTAL_BYTES) {
+                    showError(String.format(
+                            "Not enough free space: %.1f GB available, about %.1f GB required.",
+                            avail / (1024.0 * 1024.0 * 1024.0),
+                            (REQUIRED_TOTAL_BYTES - existing) / (1024.0 * 1024.0 * 1024.0)));
+                    return;
+                }
+            } catch (RuntimeException ignored) {
             }
-        } catch (RuntimeException ignored) {
         }
 
         running = true;
@@ -323,30 +442,58 @@ public final class LauncherActivity extends Activity {
         progressBar.setVisibility(View.VISIBLE);
         progressBar.setProgress(0);
         progressLabel.setVisibility(View.VISIBLE);
-        progressLabel.setText("Preparing to unpack...");
+        progressLabel.setText(dlcOnly ? "Installing DLCs..." : "Preparing to unpack...");
 
-        final Uri pickedNsp = nspUri;
+        final Uri pickedBase = baseUri;
+        final Uri pickedUpdate = updateUri;
+        final List<Uri> pickedDlcs = new ArrayList<>(dlcUris);
         final Uri pickedKeys = keysUri;
 
         new Thread(new Runnable() {
             @Override public void run() {
                 String errorMsg = null;
-                ParcelFileDescriptor pfd = null;
+                ParcelFileDescriptor basePfd = null;
+                ParcelFileDescriptor updatePfd = null;
+                List<ParcelFileDescriptor> dlcPfds = new ArrayList<>();
                 try {
                     File marker = new File(root, MARKER_UNPACKING);
-                    try (FileOutputStream fos = new FileOutputStream(marker)) {
-                        fos.write('1');
+                    if (!dlcOnly) {
+                        try (FileOutputStream fos = new FileOutputStream(marker)) {
+                            fos.write('1');
+                        }
                     }
 
                     byte[] keysBytes = readKeys(pickedKeys);
-                    pfd = getContentResolver().openFileDescriptor(pickedNsp, "r");
-                    if (pfd == null) throw new IOException("Failed to open the NSP/XCI file.");
+                    int baseFd = -1;
+                    if (!dlcOnly) {
+                        basePfd = getContentResolver().openFileDescriptor(pickedBase, "r");
+                        if (basePfd == null) throw new IOException("Failed to open the Base NSP/XCI file.");
+                        baseFd = basePfd.getFd();
+                    }
 
-                    errorMsg = NspExtractor.nativeExtract(
-                            pfd.getFd(),
+                    int updateFd = -1;
+                    if (!dlcOnly && pickedUpdate != null) {
+                        updatePfd = getContentResolver().openFileDescriptor(pickedUpdate, "r");
+                        if (updatePfd == null) throw new IOException("Failed to open the Update NSP file.");
+                        updateFd = updatePfd.getFd();
+                    }
+
+                    int[] dlcFdArray = new int[pickedDlcs.size()];
+                    for (int i = 0; i < pickedDlcs.size(); i++) {
+                        ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(pickedDlcs.get(i), "r");
+                        if (pfd == null) throw new IOException("Failed to open DLC NSP file #" + (i + 1));
+                        dlcPfds.add(pfd);
+                        dlcFdArray[i] = pfd.getFd();
+                    }
+
+                    errorMsg = NspExtractor.nativeExtractOrigins(
+                            baseFd,
+                            updateFd,
+                            dlcFdArray,
                             keysBytes,
                             getAssets(),
                             root.getAbsolutePath(),
+                            dlcOnly,
                             new NspExtractor.Progress() {
                                 private long lastUiMs = 0L;
                                 @Override
@@ -380,15 +527,17 @@ public final class LauncherActivity extends Activity {
                             });
 
                     if (errorMsg == null) {
-                        marker.delete();
+                        if (marker.exists()) marker.delete();
                         if (!isDataReady(root)) {
-                            errorMsg = "Extraction finished, but not all game files were found.";
+                            errorMsg = "Extraction finished, but not all required Sonic Origins files were found.";
                         }
                     }
                 } catch (Exception e) {
                     errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
                 } finally {
-                    if (pfd != null) {
+                    if (basePfd != null) try { basePfd.close(); } catch (IOException ignored) {}
+                    if (updatePfd != null) try { updatePfd.close(); } catch (IOException ignored) {}
+                    for (ParcelFileDescriptor pfd : dlcPfds) {
                         try { pfd.close(); } catch (IOException ignored) {}
                     }
                 }
@@ -407,7 +556,7 @@ public final class LauncherActivity extends Activity {
                     }
                 });
             }
-        }, "sxsg-unpack").start();
+        }, "origins-unpack").start();
     }
 
     private byte[] readKeys(Uri uri) throws IOException {
