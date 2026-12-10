@@ -36,7 +36,7 @@ jobs:
         run: |
           mkdir -p .work/game_dump
           gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
-          gdown "1_ijg2U1ttZhUW5J66GAiScb78JguC0q4" -O .work/game_dump/base.nsp
+          gdown "1T-fI9H5Oauv7WQ-IcGxZZxH7eYoU7qvE" -O .work/game_dump/base.nsp
           gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
           ls -lh .work/prod.keys .work/game_dump/
 
