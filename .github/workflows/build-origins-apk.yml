@@ -68,9 +68,8 @@ jobs:
           md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
 
           for label, start, end in [
-              ("alloc_loop", 0x99b9d0, 0x99bc30),
-              ("reg_table_1", 0x99c810, 0x99c950),
-              ("reg_table_2", 0x99cb9c, 0x99ccc8),
+              ("0x99b700", 0x99b700, 0x99b990),
+              ("0x9a1800", 0x9a1800, 0x9a1920),
           ]:
               print(f"=== {label} ===")
               for i in md.disasm(data[start:end], start):
