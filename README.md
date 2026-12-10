@@ -27,25 +27,4 @@ Adaptação do [SXSG-Native](https://github.com/SFEZSergey/SXSG-Native) (`nx2and
    - Inclui modo de atualização/instalação incremental de DLCs quando o jogo base já está extraído, e botão para abrir o gerenciador de Updates/DLCs sem apagar saves.
 4. **Perfil do jogo (`nxnative/dm/games/01009FB016286000/`)**:
    - `game.tsv` e `android.tsv` configurados para Sonic Origins (programa único, sem `program1/`).
-
-## Como integrar no repositório `SXSG-Native` e compilar
-
-1. Copie os arquivos desta pasta mantendo a estrutura de diretórios sobre um clone de `SFEZSergey/SXSG-Native`.
-2. Aplique a pequena adição em `nxnative/dm/android/front_android.c` descrita em `FRONT_ANDROID_AOC_PATCH.md` (autodeteção de `<g_root>/aoc` para `DM_AOC_DIR` e `shaders.dmsv` opcional).
-3. Compile `libdmhost.so` + `libadrenotools` com o Android NDK:
-   ```bash
-   python3 nxnative/dm/android/build.py \
-     --game 01009FB016286000 \
-     --ndk "$ANDROID_NDK_HOME" \
-     --release --adrenotools \
-     --out .work/origins-release
-   ```
-4. Empacote o APK:
-   ```bash
-   python3 nxnative/dm/android/tools/pack_origins_apk.py \
-     --libdmhost .work/origins-release/libdmhost.so \
-     --adrenotools-dir .work/origins-release \
-     --version-code 1 \
-     --out .work/final-artifacts/SonicOrigins-Native.apk
-   ```
-   *(Opcionalmente passe `--shaders <caminho/shaders.dmsv>` e `--mods <caminho/origins_mods.bin>` se você gerar shaders pré-traduzidos ou patches SXMP para sua versão do jogo).*
+   - ## **NENHUM ARQUIVO NSP OU KEYS SERÁ DISPONIBILIZADO**
