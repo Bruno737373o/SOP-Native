@@ -67,10 +67,28 @@ jobs:
           data = open(paths[0], "rb").read()
           md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
 
-          for label, start, end in [("crash", 0x99c400, 0x99c520), ("caller", 0x9a2520, 0x9a2640)]:
+          print("=== refs to 0x1d24cc8 ===")
+          import struct
+          for off in range(0, len(data) - 8, 4):
+              insn = struct.unpack_from("<I", data, off)[0]
+              if (insn & 0x9f000000) == 0x90000000:
+                  immlo = (insn >> 29) & 3
+                  immhi = (insn >> 5) & 0x7ffff
+                  imm = (immhi << 2) | immlo
+                  if imm & (1 << 20):
+                      imm -= (1 << 21)
+                  page = (off & ~0xfff) + (imm << 12)
+                  if page == 0x1d24000:
+                      nxt = struct.unpack_from("<I", data, off + 4)[0]
+                      if ((nxt >> 10) & 0xfff) in (0xcc8, 0xcc8 // 8):
+                          print(f"-- hit at main+0x{off:x} --")
+                          for i in md.disasm(data[max(0, off - 24):off + 44], max(0, off - 24)):
+                              print(f"main+0x{i.address:x}: {i.mnemonic}\t{i.op_str}")
+
+          for label, start, end in [("0x6e9290", 0x6e9240, 0x6e9320), ("0x6e469c", 0x6e45a0, 0x6e4720)]:
               print(f"=== {label} ===")
-              for insn in md.disasm(data[start:end], start):
-                  print(f"main+0x{insn.address:x}: {insn.mnemonic}\t{insn.op_str}")
+              for i in md.disasm(data[start:end], start):
+                  print(f"main+0x{i.address:x}: {i.mnemonic}\t{i.op_str}")
           EOF
 
       - name: Build libdmhost.so + adrenotools
