@@ -54,28 +54,6 @@ jobs:
             --build-dir "$BUILD_DIR" \
             --out .work/origins_mods.bin
 
-      - name: Disassemble crash sites
-        run: |
-          pip install -q capstone
-          python3 - << 'EOF'
-          import glob
-          from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
-
-          paths = glob.glob(".work/game_dump/01009FB016286000_build/**/main.patched.bin", recursive=True)
-          if not paths:
-              paths = glob.glob(".work/game_dump/01009FB016286000_build/**/main.bin", recursive=True)
-          data = open(paths[0], "rb").read()
-          md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-
-          for label, start, end in [
-              ("0x99b700", 0x99b700, 0x99b990),
-              ("0x9a1800", 0x9a1800, 0x9a1920),
-          ]:
-              print(f"=== {label} ===")
-              for i in md.disasm(data[start:end], start):
-                  print(f"main+0x{i.address:x}: {i.mnemonic}\t{i.op_str}")
-          EOF
-
       - name: Build libdmhost.so + adrenotools
         run: |
           python3 nxnative/dm/android/build.py \
