@@ -36,7 +36,7 @@ jobs:
         run: |
           mkdir -p .work/game_dump
           gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
-          gdown "1_ijg2U1ttZhUW5J66GAiScb78JguC0q4" -O ".work/game_dump/Sonic Origins [01009FB016286000][v0].nsp"
+          gdown "1_ijg2U1ttZhUW5J66GAiScb78JguC0q4" -O .work/game_dump/base.nsp
           gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
           ls -lh .work/prod.keys .work/game_dump/
 
@@ -53,6 +53,25 @@ jobs:
           python3 nxnative/dm/android/tools/make_origins_modpatch.py \
             --build-dir "$BUILD_DIR" \
             --out .work/origins_mods.bin
+
+      - name: Disassemble crash sites
+        run: |
+          pip install -q capstone
+          python3 - << 'EOF'
+          import glob
+          from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+
+          paths = glob.glob(".work/game_dump/01009FB016286000_build/**/main.patched.bin", recursive=True)
+          if not paths:
+              paths = glob.glob(".work/game_dump/01009FB016286000_build/**/main.bin", recursive=True)
+          data = open(paths[0], "rb").read()
+          md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+
+          for label, start, end in [("crash", 0x99c400, 0x99c520), ("caller", 0x9a2520, 0x9a2640)]:
+              print(f"=== {label} ===")
+              for insn in md.disasm(data[start:end], start):
+                  print(f"main+0x{insn.address:x}: {insn.mnemonic}\t{insn.op_str}")
+          EOF
 
       - name: Build libdmhost.so + adrenotools
         run: |
