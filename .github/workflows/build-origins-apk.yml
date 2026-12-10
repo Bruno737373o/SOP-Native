@@ -67,25 +67,11 @@ jobs:
           data = open(paths[0], "rb").read()
           md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
 
-          print("=== refs to 0x1d24cc8 ===")
-          import struct
-          for off in range(0, len(data) - 8, 4):
-              insn = struct.unpack_from("<I", data, off)[0]
-              if (insn & 0x9f000000) == 0x90000000:
-                  immlo = (insn >> 29) & 3
-                  immhi = (insn >> 5) & 0x7ffff
-                  imm = (immhi << 2) | immlo
-                  if imm & (1 << 20):
-                      imm -= (1 << 21)
-                  page = (off & ~0xfff) + (imm << 12)
-                  if page == 0x1d24000:
-                      nxt = struct.unpack_from("<I", data, off + 4)[0]
-                      if ((nxt >> 10) & 0xfff) in (0xcc8, 0xcc8 // 8):
-                          print(f"-- hit at main+0x{off:x} --")
-                          for i in md.disasm(data[max(0, off - 24):off + 44], max(0, off - 24)):
-                              print(f"main+0x{i.address:x}: {i.mnemonic}\t{i.op_str}")
-
-          for label, start, end in [("0x6e9290", 0x6e9240, 0x6e9320), ("0x6e469c", 0x6e45a0, 0x6e4720)]:
+          for label, start, end in [
+              ("alloc_loop", 0x99b9d0, 0x99bc30),
+              ("reg_table_1", 0x99c810, 0x99c950),
+              ("reg_table_2", 0x99cb9c, 0x99ccc8),
+          ]:
               print(f"=== {label} ===")
               for i in md.disasm(data[start:end], start):
                   print(f"main+0x{i.address:x}: {i.mnemonic}\t{i.op_str}")
