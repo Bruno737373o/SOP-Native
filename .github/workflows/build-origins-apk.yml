@@ -22,6 +22,9 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Apply Sonic Origins HE2 fixes and optimizations
+        run: python3 patch_sop_origins.py --repo .
+
       - name: Install Android NDK r27c (27.2.12479018)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
