@@ -15,6 +15,7 @@ SXSG_NE = "(DM_GAME_PROGRAM_ID & ~0xfffull) != 0x01005EA01C0FC000ull"
 BOTH_EQ = "((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01005EA01C0FC000ull || (DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01009FB016286000ull)"
 BOTH_NE = "((DM_GAME_PROGRAM_ID & ~0xfffull) != 0x01005EA01C0FC000ull && (DM_GAME_PROGRAM_ID & ~0xfffull) != 0x01009FB016286000ull)"
 
+# Apenas variáveis com scope=profile em nxnative/dm/settings.tsv (debug ficam no front_android.c)
 ANDROID_TSV_NEW = """# Android port profile for Sonic Origins (01009FB016286000)
 status\texperimental
 package\torg.nx2a.t01009fb016286000
@@ -25,11 +26,8 @@ env\tDM_VK_CB_DRAWS=0
 env\tDM_VK_FDZ=1
 env\tDM_VK_UBWC=0
 env\tDM_VK_ORDER_KEEP=0
-env\tDM_VK_MIP_MAX=0
 env\tDM_VK_BC_DRAW=0
 env\tDM_NVN_CPU_TEX2D_FIRST_USE=0
-env\tDM_VK_LRZ_TOUCH=0
-env\tDM_VK_ZEROCOPY_LAZY=1
 env\tDM_VK_NARROW_OP_BARRIER=1
 env\tDM_VK_FP16_CS=0
 env\tDM_PIN_REPLAY=perf
@@ -68,7 +66,7 @@ def main() -> int:
     args = ap.parse_args()
     repo = args.repo.resolve()
 
-    # 1. Atualiza android.tsv do Sonic Origins
+    # 1. Atualiza android.tsv do Sonic Origins (somente scope=profile)
     android_tsv = repo / "nxnative/dm/games/01009FB016286000/android.tsv"
     if android_tsv.parent.is_dir():
         android_tsv.write_text(ANDROID_TSV_NEW, encoding="utf-8")
@@ -92,11 +90,18 @@ def main() -> int:
         [(SXSG_EQ, BOTH_EQ)],
     )
 
-    # 5. Libera otimizações de threads/Vulkan em front_android.c
+    # 5. Libera otimizações de threads/Vulkan em front_android.c + DM_VK_MIP_MAX=0 para Sonic Origins
     patch_text_file(
         repo / "nxnative/dm/android/front_android.c",
-        [(f"if ({SXSG_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
-          f"if ({BOTH_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"")],
+        [
+            (
+                f"if ({SXSG_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
+                f"if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01009FB016286000ull) {{\n"
+                f"        setenv(\"DM_VK_MIP_MAX\", \"0\", 0);\n"
+                f"    }}\n"
+                f"    if ({BOTH_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
+            )
+        ],
     )
     return 0
 
