@@ -4,6 +4,7 @@ Otimizador de env.txt e correção do menu 3D (ilhas) para Sonic Origins (SOP-Na
 
 Uso no Termux (Android):
   python3 origins_env_optimizer.py --profile fix-islands
+  python3 origins_env_optimizer.py --profile mali
   python3 origins_env_optimizer.py --profile performance
   python3 origins_env_optimizer.py --profile diag
 """
@@ -38,7 +39,34 @@ PROFILES = {
         "DM_MOTION": "0",
         "DM_SHAKE_G": "0",
     },
-    # Máxima performance após confirmar que as ilhas aparecem
+    # Otimizado para GPUs ARM Mali (Bifrost / Valhall): FP16 em fragment, tiler/CB limitado e sem UBWC/LRZ
+    "mali": {
+        "DM_VK_UBWC": "0",
+        "DM_VK_FDZ": "1",
+        "DM_VK_ORDER_KEEP": "0",
+        "DM_VK_MIP_MAX": "0",
+        "DM_VK_BC_DRAW": "0",
+        "DM_NVN_CPU_TEX2D_FIRST_USE": "0",
+        "DM_VK_FAST_CLEAR": "0",
+        "DM_VK_DROP_UNUSED_DEP": "0",
+        "DM_NVN_ASYNC": "1",
+        "DM_VK_SETSPLIT": "1",
+        "DM_VK_CB_DRAWS": "64",
+        "DM_VK_LRZ_TOUCH": "0",
+        "DM_VK_ZEROCOPY_LAZY": "1",
+        "DM_VK_NARROW_OP_BARRIER": "1",
+        "DM_VK_FP16": "1",
+        "DM_VK_FP16_CS": "0",
+        "DM_VK_SWAP_IMAGES": "2",
+        "DM_VK_PQ_MAX": "1",
+        "DM_PIN_REPLAY": "perf",
+        "DM_PIN_GUEST": "perf",
+        "DM_ADAPTIVE_FPS": "0",
+        "DM_GPU_TURBO": "0",
+        "DM_MOTION": "0",
+        "DM_SHAKE_G": "0",
+    },
+    # Máxima performance em Adreno/Turnip após confirmar que as ilhas aparecem
     "performance": {
         "DM_VK_UBWC": "11",
         "DM_VK_FDZ": "1",
