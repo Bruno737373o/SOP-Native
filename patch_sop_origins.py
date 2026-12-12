@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Aplica patches de otimização e correção de renderização (menu 3D / ilhas da Hedgehog Engine 2 + GPU Mali)
-diretamente no código-fonte do repositório SOP-Native para o Title ID 01009FB016286000 (Sonic Origins).
+Aplica patches de otimização, correção do menu 3D (ilhas HE2), suporte a GPU Mali,
+otimização de áudio miniaudio e autodeteção de DLC (DM_AOC_DIR) no repositório SOP-Native
+para o Title ID 01009FB016286000 (Sonic Origins).
 
 Uso na raiz do repositório SOP-Native:
   python3 patch_sop_origins.py --repo .
@@ -30,6 +31,7 @@ env\tDM_VK_BC_DRAW=0
 env\tDM_NVN_CPU_TEX2D_FIRST_USE=0
 env\tDM_VK_NARROW_OP_BARRIER=1
 env\tDM_VK_FP16_CS=0
+env\tDM_AAUDIO_CALLBACK_MS=10
 env\tDM_PIN_REPLAY=perf
 env\tDM_PIN_GUEST=perf
 env\tDM_ADAPTIVE_FPS=0
@@ -37,6 +39,18 @@ env\tDM_GPU_TURBO=0
 env\tDM_MOTION=0
 env\tDM_SHAKE_G=0
 """
+
+AOC_PATCH_ANCHOR = '    snprintf(p, sizeof p, "%s/shaders.dmsv", g_root); setenv("DM_VK_SHADERS", p, 0);'
+AOC_PATCH_CODE = '''    snprintf(p, sizeof p, "%s/shaders.dmsv", g_root); setenv("DM_VK_SHADERS", p, 0);
+    // Auto-detect on-device extracted DLCs (<filesDir>/aoc) if DM_AOC_DIR was not already set by env.txt
+    if (!getenv("DM_AOC_DIR")) {
+        snprintf(p, sizeof p, "%s/aoc", g_root);
+        struct stat aoc_st;
+        if (stat(p, &aoc_st) == 0 && S_ISDIR(aoc_st.st_mode)) {
+            setenv("DM_AOC_DIR", p, 0);
+            LOG("NX2A host on Android: auto-detected DLC directory DM_AOC_DIR=%s", p);
+        }
+    }'''
 
 
 def patch_text_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
@@ -61,12 +75,12 @@ def patch_text_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Habilita otimizações HE2, correções de ilhas 3D e suporte Mali no SOP-Native.")
+    ap = argparse.ArgumentParser(description="Habilita otimizações HE2, ilhas 3D, GPU Mali e autodeteção DLC no SOP-Native.")
     ap.add_argument("--repo", type=Path, default=Path("."), help="Raiz do repositório SOP-Native")
     args = ap.parse_args()
     repo = args.repo.resolve()
 
-    # 1. Atualiza android.tsv do Sonic Origins (somente scope=profile)
+    # 1. Atualiza android.tsv do Sonic Origins (somente scope=profile, inclui DM_AAUDIO_CALLBACK_MS=10)
     android_tsv = repo / "nxnative/dm/games/01009FB016286000/android.tsv"
     if android_tsv.parent.is_dir():
         android_tsv.write_text(ANDROID_TSV_NEW, encoding="utf-8")
@@ -90,10 +104,17 @@ def main() -> int:
         [(SXSG_EQ, BOTH_EQ)],
     )
 
-    # 5. Libera otimizações de threads/Vulkan em front_android.c + ajustes automáticos para Sonic Origins e GPU Mali
+    # 5. Evita prewarm multi-thread competindo por RAM em dispositivos médios
+    patch_text_file(
+        repo / "nxnative/dm/android/gfx_vk_exec_pipelines.inc",
+        [(f"int sxsg = {SXSG_EQ};", f"int sxsg = {BOTH_EQ};")],
+    )
+
+    # 6. Aplica autodeteção de DLC (FRONT_ANDROID_AOC_PATCH.md) + otimizações HE2 e Mali em front_android.c
     patch_text_file(
         repo / "nxnative/dm/android/front_android.c",
         [
+            (AOC_PATCH_ANCHOR, AOC_PATCH_CODE),
             (
                 f"if ({SXSG_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
                 f"if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01009FB016286000ull) {{\n"
@@ -103,10 +124,11 @@ def main() -> int:
                 f"            setenv(\"DM_VK_FP16_CS\", \"0\", 0);\n"
                 f"            setenv(\"DM_VK_UBWC\", \"0\", 0);\n"
                 f"            setenv(\"DM_VK_PQ_MAX\", \"1\", 0);\n"
+                f"            setenv(\"DM_VK_CB_DRAWS\", \"64\", 0);\n"
                 f"        }}\n"
                 f"    }}\n"
                 f"    if ({BOTH_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
-            )
+            ),
         ],
     )
     return 0
