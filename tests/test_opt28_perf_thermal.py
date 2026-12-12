@@ -2055,7 +2055,7 @@ int main(void) {
 class TestOpt48DeepThermalAudit(unittest.TestCase):
     def test_opt48_display_60hz_aaudio_helpers_pcache_and_tsq(self):
         front_src = FRONT_SRC.read_text(encoding='utf-8')
-        aa_src = (ROOT / 'nxnative/dm/android/compat/audiotoolbox_aaudio.c').read_text(encoding='utf-8')
+        aa_src = (ROOT / 'nxnative/dm/android/miniaudio/audiotoolbox_miniaudio.c').read_text(encoding='utf-8')
         ha_src = (ROOT / 'nxnative/dm/host/hle_audio.c').read_text(encoding='utf-8')
         hap_src = (ROOT / 'nxnative/dm/android/haptics_android.c').read_text(encoding='utf-8')
         sdk_src = (ROOT / 'nxnative/dm/host/hle_sdk16.c').read_text(encoding='utf-8')
@@ -2071,9 +2071,9 @@ class TestOpt48DeepThermalAudit(unittest.TestCase):
         # SXSG keeps stock low-latency 5 ms AAudio defaults; env switches remain opt-in and callback thread stays untouched RT
         self.assertNotIn('setenv("DM_AAUDIO_LOW_LATENCY", "0", 0);', front_src)
         self.assertNotIn('setenv("DM_AAUDIO_CALLBACK_MS", "10", 0);', front_src)
-        self.assertIn('AAUDIO_PERFORMANCE_MODE_NONE', aa_src)
+        self.assertIn('ma_performance_profile_conservative', aa_src)
         self.assertIn('DM_AAUDIO_CALLBACK_MS', aa_src)
-        on_data = csrc.between(aa_src, 'static aaudio_data_callback_result_t on_data(', 'static void on_error(')
+        on_data = csrc.between(aa_src, 'static void on_data(', 'static void on_notify(')
         self.assertNotIn('dm_perf_guest_thread()', on_data)
 
         # Off-Prime pinning on input, haptics, vsync, au_watchdog, and pipeline cache save threads (RT audio threads left stock)
@@ -2287,7 +2287,7 @@ int main(void) {
 class TestOpt50AudioHighLightsThermal(unittest.TestCase):
     def test_opt52_audio_high_lights_and_adpf_thermal(self):
         front_src = FRONT_SRC.read_text(encoding='utf-8')
-        aa_src = (ROOT / 'nxnative/dm/android/compat/audiotoolbox_aaudio.c').read_text(encoding='utf-8')
+        aa_src = (ROOT / 'nxnative/dm/android/miniaudio/audiotoolbox_miniaudio.c').read_text(encoding='utf-8')
         ha_src = (ROOT / 'nxnative/dm/host/hle_audio.c').read_text(encoding='utf-8')
         pc_src = (ROOT / 'nxnative/dm/android/gfx_vk_pipeline_cache.inc').read_text(encoding='utf-8')
         pres_src = (ROOT / 'nxnative/dm/android/gfx_vk_present.c').read_text(encoding='utf-8')
@@ -2299,7 +2299,7 @@ class TestOpt50AudioHighLightsThermal(unittest.TestCase):
         # 1. Audio restored to low-latency 5 ms callbacks & untouched RT threads
         self.assertNotIn('DM_AAUDIO_LOW_LATENCY', front_src)
         self.assertNotIn('DM_AAUDIO_CALLBACK_MS', front_src)
-        self.assertNotIn('dm_perf_guest_thread', csrc.between(aa_src, 'static aaudio_data_callback_result_t on_data(', 'static void on_error('))
+        self.assertNotIn('dm_perf_guest_thread', csrc.between(aa_src, 'static void on_data(', 'static void on_notify('))
         for fn in ('static void *event_notify(', 'static void *null_sink('):
             self.assertNotIn('dm_perf_guest_thread', ha_src[ha_src.index(fn):ha_src.index(fn) + 400])
 
