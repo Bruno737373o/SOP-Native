@@ -233,7 +233,7 @@ static void backend_stop(aout *a) {
     else if (a->backend == BK_NULL) null_stop(a);
 }
 #ifdef __ANDROID__
-#define DM_AUDIO_DEFAULT 1   // the Android app plays through AAudio (android/compat/audiotoolbox_aaudio.c) like the iOS app through RemoteIO
+#define DM_AUDIO_DEFAULT 1   // the Android app plays through miniaudio (android/miniaudio/audiotoolbox_miniaudio.c) like the iOS app through RemoteIO
 #else
 #define DM_AUDIO_DEFAULT TARGET_OS_IPHONE
 #endif
