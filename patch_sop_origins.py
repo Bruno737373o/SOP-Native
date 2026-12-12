@@ -80,6 +80,13 @@ def main() -> int:
     args = ap.parse_args()
     repo = args.repo.resolve()
 
+    # 0. Remove audiotoolbox_aaudio.c legado se audiotoolbox_miniaudio.c existir (evita duplicate symbol no ld.lld)
+    miniaudio_c = repo / "nxnative/dm/android/miniaudio/audiotoolbox_miniaudio.c"
+    legacy_aaudio_c = repo / "nxnative/dm/android/compat/audiotoolbox_aaudio.c"
+    if miniaudio_c.is_file() and legacy_aaudio_c.is_file():
+        legacy_aaudio_c.unlink()
+        print(f"[OK] Removido arquivo legado conflitante: {legacy_aaudio_c}")
+
     # 1. Atualiza android.tsv do Sonic Origins (somente scope=profile, inclui DM_AAUDIO_CALLBACK_MS=10)
     android_tsv = repo / "nxnative/dm/games/01009FB016286000/android.tsv"
     if android_tsv.parent.is_dir():
