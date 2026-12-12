@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Aplica patches de otimização e correção de renderização (menu 3D / ilhas da Hedgehog Engine 2)
+Aplica patches de otimização e correção de renderização (menu 3D / ilhas da Hedgehog Engine 2 + GPU Mali)
 diretamente no código-fonte do repositório SOP-Native para o Title ID 01009FB016286000 (Sonic Origins).
 
 Uso na raiz do repositório SOP-Native:
@@ -61,7 +61,7 @@ def patch_text_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Habilita otimizações HE2 e correções de ilhas 3D no SOP-Native.")
+    ap = argparse.ArgumentParser(description="Habilita otimizações HE2, correções de ilhas 3D e suporte Mali no SOP-Native.")
     ap.add_argument("--repo", type=Path, default=Path("."), help="Raiz do repositório SOP-Native")
     args = ap.parse_args()
     repo = args.repo.resolve()
@@ -90,7 +90,7 @@ def main() -> int:
         [(SXSG_EQ, BOTH_EQ)],
     )
 
-    # 5. Libera otimizações de threads/Vulkan em front_android.c + DM_VK_MIP_MAX=0 para Sonic Origins
+    # 5. Libera otimizações de threads/Vulkan em front_android.c + ajustes automáticos para Sonic Origins e GPU Mali
     patch_text_file(
         repo / "nxnative/dm/android/front_android.c",
         [
@@ -98,6 +98,12 @@ def main() -> int:
                 f"if ({SXSG_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
                 f"if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01009FB016286000ull) {{\n"
                 f"        setenv(\"DM_VK_MIP_MAX\", \"0\", 0);\n"
+                f"        if (is_mali_device()) {{\n"
+                f"            setenv(\"DM_VK_FP16\", \"1\", 0);\n"
+                f"            setenv(\"DM_VK_FP16_CS\", \"0\", 0);\n"
+                f"            setenv(\"DM_VK_UBWC\", \"0\", 0);\n"
+                f"            setenv(\"DM_VK_PQ_MAX\", \"1\", 0);\n"
+                f"        }}\n"
                 f"    }}\n"
                 f"    if ({BOTH_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
             )
