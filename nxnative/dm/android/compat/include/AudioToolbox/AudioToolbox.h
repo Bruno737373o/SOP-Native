@@ -1,5 +1,5 @@
 // Android port: the AudioToolbox subset the host uses.
-//   AudioUnit (an output unit with a render callback) on AAudio: dm/android/compat/audiotoolbox_aaudio.c. Only the output unit, the stream format (interleaved
+//   AudioUnit (an output unit with a render callback) on miniaudio (AAudio, OpenSL ES fallback): dm/android/miniaudio/audiotoolbox_miniaudio.c. Only the output unit, the stream format (interleaved
 //   linear PCM) and the render callback are supported, which is all hle_audio.c sets.
 //   AudioConverter (AAC → interleaved 16-bit PCM for the SDK's movie library) on MediaCodec: dm/android/compat/audioconverter_mediacodec.c.
 #pragma once
