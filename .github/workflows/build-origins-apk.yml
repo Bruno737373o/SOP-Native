@@ -35,10 +35,10 @@ jobs:
           pip install -r requirements.txt
           pip install gdown pycryptodome
 
-      - name: Download Mesa Turnip driver (Adreno; ignored automatically on Mali)
+      - name: Download Mesa Turnip driver (Adreno 710/720/722 v4.8; ignored automatically on Mali)
         run: |
           mkdir -p .work/final-artifacts
-          curl -fsSL "https://github.com/K11MCH1/AdrenoToolsDrivers/releases/download/v26.0.0-rc08/Turnip_v26.0.0_R8.zip" -o /tmp/turnip.zip
+          curl -fsSL "https://github.com/Vauzi-17/710/releases/download/4.8/Turnip-710-720-722-v4.8-unified.zip" -o /tmp/turnip.zip
           unzip -p /tmp/turnip.zip "*.so" > .work/final-artifacts/libvulkan_freedreno.so
           rm -f /tmp/turnip.zip
           ls -lh .work/final-artifacts/libvulkan_freedreno.so
