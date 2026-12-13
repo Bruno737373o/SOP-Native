@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Aplica patches de otimização, correção do menu 3D (ilhas HE2), suporte a GPU Mali,
-otimização de áudio miniaudio e autodeteção de DLC (DM_AOC_DIR) no repositório SOP-Native
-para o Title ID 01009FB016286000 (Sonic Origins).
+Aplica patches de otimização, prevenção de crashes, correção do menu 3D (ilhas HE2),
+suporte completo a GPU Mali, otimização de áudio miniaudio e autodeteção de DLC (DM_AOC_DIR)
+no repositório SOP-Native para o Title ID 01009FB016286000 (Sonic Origins).
 
 Uso na raiz do repositório SOP-Native:
   python3 patch_sop_origins.py --repo .
@@ -75,7 +75,7 @@ def patch_text_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Habilita otimizações HE2, ilhas 3D, GPU Mali e autodeteção DLC no SOP-Native.")
+    ap = argparse.ArgumentParser(description="Otimizações HE2, prevenção de crashes, Mali e autodeteção DLC no SOP-Native.")
     ap.add_argument("--repo", type=Path, default=Path("."), help="Raiz do repositório SOP-Native")
     args = ap.parse_args()
     repo = args.repo.resolve()
@@ -87,13 +87,13 @@ def main() -> int:
         legacy_aaudio_c.unlink()
         print(f"[OK] Removido arquivo legado conflitante: {legacy_aaudio_c}")
 
-    # 1. Atualiza android.tsv do Sonic Origins (somente scope=profile, inclui DM_AAUDIO_CALLBACK_MS=10)
+    # 1. Atualiza android.tsv do Sonic Origins (somente scope=profile)
     android_tsv = repo / "nxnative/dm/games/01009FB016286000/android.tsv"
     if android_tsv.parent.is_dir():
         android_tsv.write_text(ANDROID_TSV_NEW, encoding="utf-8")
         print(f"[OK] Atualizado: {android_tsv}")
 
-    # 2. Desativa order_keep no game.tsv para evitar descarte de barreiras em ilhas 3D
+    # 2. Desativa order_keep no game.tsv para evitar descarte de barreiras em ilhas 3D / crashes
     patch_text_file(
         repo / "nxnative/dm/games/01009FB016286000/game.tsv",
         [("order_keep\ton", "order_keep\toff")],
@@ -111,13 +111,25 @@ def main() -> int:
         [(SXSG_EQ, BOTH_EQ)],
     )
 
-    # 5. Evita prewarm multi-thread competindo por RAM em dispositivos médios
+    # 5. Evita prewarm multi-thread competindo por RAM (previne OOM/crash) em gfx_vk_exec_pipelines.inc
     patch_text_file(
         repo / "nxnative/dm/android/gfx_vk_exec_pipelines.inc",
         [(f"int sxsg = {SXSG_EQ};", f"int sxsg = {BOTH_EQ};")],
     )
 
-    # 6. Aplica autodeteção de DLC (FRONT_ANDROID_AOC_PATCH.md) + otimizações HE2 e Mali em front_android.c
+    # 6. Libera subgroup 64 pinning em compute shaders HE2 para Adreno em gfx_vk_core.c
+    patch_text_file(
+        repo / "nxnative/dm/android/gfx_vk_core.c",
+        [(f"if ({SXSG_NE} || !local) return NULL;", f"if ({BOTH_NE} || !local) return NULL;")],
+    )
+
+    # 7. Libera filtro ADPF de threads em segundo plano em perf_android.c (evita perda de FPS)
+    patch_text_file(
+        repo / "nxnative/dm/android/perf_android.c",
+        [(f"if ({SXSG_EQ}) {{", f"if ({BOTH_EQ}) {{")],
+    )
+
+    # 8. Aplica autodeteção de DLC + otimizações térmicas/CPU (QoS/spin) + proteção de crashes na Mali em front_android.c
     patch_text_file(
         repo / "nxnative/dm/android/front_android.c",
         [
@@ -127,14 +139,20 @@ def main() -> int:
                 f"if ((DM_GAME_PROGRAM_ID & ~0xfffull) == 0x01009FB016286000ull) {{\n"
                 f"        setenv(\"DM_VK_MIP_MAX\", \"0\", 0);\n"
                 f"        if (is_mali_device()) {{\n"
-                f"            setenv(\"DM_VK_FP16\", \"1\", 0);\n"
+                f"            setenv(\"DM_VK_FP16\", \"2\", 0);\n"
                 f"            setenv(\"DM_VK_FP16_CS\", \"0\", 0);\n"
                 f"            setenv(\"DM_VK_UBWC\", \"0\", 0);\n"
                 f"            setenv(\"DM_VK_PQ_MAX\", \"1\", 0);\n"
+                f"            setenv(\"DM_VK_SWAP_IMAGES\", \"2\", 0);\n"
                 f"            setenv(\"DM_VK_CB_DRAWS\", \"64\", 0);\n"
+                f"            if (sxsg_sys_ram_mb() <= 6656ull) setenv(\"DM_VK_NOPREWARM\", \"1\", 0);\n"
                 f"        }}\n"
                 f"    }}\n"
                 f"    if ({BOTH_EQ}) {{\n        setenv(\"DM_VK_ZEROCOPY_LAZY\"",
+            ),
+            (
+                f"if ({SXSG_EQ}) {{\n          long max_mhz = sxsg_cpu_max_mhz();",
+                f"if ({BOTH_EQ}) {{\n          long max_mhz = sxsg_cpu_max_mhz();",
             ),
         ],
     )
