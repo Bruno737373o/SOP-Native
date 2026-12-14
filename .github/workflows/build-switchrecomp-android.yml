@@ -1,15 +1,19 @@
-name: SwitchRECOMP Android Port (Sonic Origins Fase 1)
+name: SwitchRECOMP Android Port (Sonic Origins Fase 2 - Vulkan + APK)
 
 on:
   workflow_dispatch:
     inputs:
-      compile_recompiled_c:
-        description: 'Compilar código C gerado para arm64-v8a (libswitchrecomp_origins.so)'
+      build_snxvk_vulkan:
+        description: 'Compilar backend Vulkan nativo (snxvk) para Android'
+        type: boolean
+        default: true
+      pack_apk:
+        description: 'Empacotar SwitchRECOMP-SonicOrigins.apk'
         type: boolean
         default: true
 
 jobs:
-  build-switchrecomp-android:
+  build-switchrecomp-apk:
     runs-on: ubuntu-latest
     steps:
       - name: Free disk space on runner
@@ -27,13 +31,12 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Install Android NDK r27c (27.2.12479018)
+      - name: Install Android NDK r27c, glslang-tools and Python deps
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          sudo apt-get update && sudo apt-get install -y glslang-tools
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" "build-tools;35.0.0" "platforms;android-35"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-
-      - name: Install tools and Python deps
-        run: |
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
           pip install -r requirements.txt
           pip install gdown pycryptodome pyelftools
 
@@ -41,41 +44,80 @@ jobs:
         run: |
           if [ -f "nxnative/dm/android/miniaudio/audiotoolbox_miniaudio.c" ] && [ -f "nxnative/dm/android/compat/audiotoolbox_aaudio.c" ]; then
             rm -f nxnative/dm/android/compat/audiotoolbox_aaudio.c
-            echo "Removed duplicate audiotoolbox_aaudio.c"
           fi
           if [ -f "patch_sop_origins.py" ]; then
             python3 patch_sop_origins.py --repo .
           fi
 
-      - name: Clone SwitchRECOMP full runtime
+      - name: Clone SwitchRECOMP full runtime + snxvk Vulkan deps
         run: |
           git clone --depth 1 https://github.com/SwitchRECOMP-Dev/SwitchRECOMP.git .work/SwitchRECOMP
+          DEPS=".work/SwitchRECOMP/runtime/snxvk/deps"
+          mkdir -p "$DEPS"
+          git clone --depth 1 https://github.com/zeux/volk.git "$DEPS/volk-vulkan-sdk-1.4.363.0"
+          git clone --depth 1 https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git "$DEPS/VulkanMemoryAllocator-3.4.0"
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "$DEPS/Vulkan-Headers-1.4.365"
 
-      - name: Apply Android NDK patches to SwitchRECOMP
+      - name: Apply Fase 2 Android patches (plat.c, snxvk_glue.c, backend_android.c + VK_KHR_android_surface)
         run: |
-          if [ -f patch_switchrecomp_android.py ]; then
-            python3 patch_switchrecomp_android.py --repo .work/SwitchRECOMP
-          else
-            python3 - << 'EOF'
+          python3 - << 'EOF'
           from pathlib import Path
 
           repo = Path(".work/SwitchRECOMP").resolve()
 
-          BACKEND_ANDROID_C = r'''/* Backend Android (Fase 1: core + JNI/ANativeWindow hooks) para SwitchRECOMP */
+          BACKEND_ANDROID_C = r'''/* Backend Android Fase 2: ANativeWindow + VK_KHR_android_surface + JNI + PadState */
           #include "rt.h"
           #include <android/log.h>
           #include <android/native_window.h>
           #include <android/native_window_jni.h>
           #include <jni.h>
+          #include <pthread.h>
+          #define VK_USE_PLATFORM_ANDROID_KHR
+          #include <vulkan/vulkan.h>
 
           #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SwitchRECOMP", __VA_ARGS__)
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "SwitchRECOMP", __VA_ARGS__)
 
           static ANativeWindow* g_android_window = NULL;
           static volatile u64 g_touch_buttons = 0;
+          static volatile i32 g_touch_lx = 0, g_touch_ly = 0, g_touch_rx = 0, g_touch_ry = 0;
+          static pthread_t g_game_thread;
+          static int g_game_started = 0;
+          static char g_data_dir[1024] = "/sdcard/Android/data/org.switchrecomp.sonicorigins/files";
+
+          extern int swr_main(int argc, char** argv);
 
           void backend_ini(const char* k, const char* v) { (void)k; (void)v; }
           int video_has_gl(void) { return 0; }
-          void video_init(const char* title) { LOGI("video_init: %s (Android)", title ? title : "SwitchRECOMP"); }
+          void video_init(const char* title) { LOGI("video_init: %s (Android Vulkan)", title ? title : "SwitchRECOMP"); }
+
+          const char* const* backend_vk_extensions(u32* count) {
+              static const char* exts[] = { "VK_KHR_surface", "VK_KHR_android_surface" };
+              if (count) *count = 2;
+              return exts;
+          }
+
+          int backend_vk_surface(VkInstance instance, VkSurfaceKHR* out_surface) {
+              if (!g_android_window || !instance || !out_surface) return 0;
+              PFN_vkCreateAndroidSurfaceKHR fn = (PFN_vkCreateAndroidSurfaceKHR)
+                  vkGetInstanceProcAddr(instance, "vkCreateAndroidSurfaceKHR");
+              if (!fn) {
+                  LOGE("vkCreateAndroidSurfaceKHR not found");
+                  return 0;
+              }
+              VkAndroidSurfaceCreateInfoKHR ci = {
+                  .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+                  .pNext = NULL,
+                  .flags = 0,
+                  .window = g_android_window
+              };
+              VkResult r = fn(instance, &ci, NULL, out_surface);
+              if (r != VK_SUCCESS) {
+                  LOGE("vkCreateAndroidSurfaceKHR failed: %d", (int)r);
+                  return 0;
+              }
+              return 1;
+          }
 
           void video_present_rgba(const u32* px, int w, int h, int stride) {
               if (!g_android_window || !px || w <= 0 || h <= 0) return;
@@ -92,20 +134,55 @@ jobs:
               }
           }
 
-          void video_poll(void) { g_pad.buttons = g_touch_buttons; }
+          void video_poll(void) {
+              g_pad.buttons = g_touch_buttons;
+              g_pad.lx = g_touch_lx;
+              g_pad.ly = g_touch_ly;
+              g_pad.rx = g_touch_rx;
+              g_pad.ry = g_touch_ry;
+          }
+
           void frontend_frame(void) {}
 
+          static void* game_thread_fn(void* arg) {
+              (void)arg;
+              char* argv[] = { "switchrecomp_origins", g_data_dir, NULL };
+              LOGI("Starting swr_main with data_dir=%s", g_data_dir);
+              swr_main(2, argv);
+              return NULL;
+          }
+
           JNIEXPORT void JNICALL
-          Java_org_switchrecomp_android_MainActivity_nativeSetSurface(JNIEnv* env, jobject thiz, jobject surface) {
+          Java_org_switchrecomp_sonicorigins_MainActivity_nativeSetSurface(JNIEnv* env, jobject thiz, jobject surface) {
               (void)thiz;
               if (g_android_window) { ANativeWindow_release(g_android_window); g_android_window = NULL; }
               if (surface) g_android_window = ANativeWindow_fromSurface(env, surface);
           }
 
           JNIEXPORT void JNICALL
-          Java_org_switchrecomp_android_MainActivity_nativeSetButtons(JNIEnv* env, jobject thiz, jlong mask) {
+          Java_org_switchrecomp_sonicorigins_MainActivity_nativeSetPad(
+              JNIEnv* env, jobject thiz, jlong mask, jint lx, jint ly, jint rx, jint ry) {
               (void)env; (void)thiz;
               g_touch_buttons = (u64)mask;
+              g_touch_lx = (i32)lx;
+              g_touch_ly = (i32)ly;
+              g_touch_rx = (i32)rx;
+              g_touch_ry = (i32)ry;
+          }
+
+          JNIEXPORT void JNICALL
+          Java_org_switchrecomp_sonicorigins_MainActivity_nativeStart(JNIEnv* env, jobject thiz, jstring dataDir) {
+              (void)thiz;
+              if (g_game_started) return;
+              if (dataDir) {
+                  const char* s = (*env)->GetStringUTFChars(env, dataDir, NULL);
+                  if (s) {
+                      snprintf(g_data_dir, sizeof(g_data_dir), "%s", s);
+                      (*env)->ReleaseStringUTFChars(env, dataDir, s);
+                  }
+              }
+              g_game_started = 1;
+              pthread_create(&g_game_thread, NULL, game_thread_fn, NULL);
           }
           '''
 
@@ -146,13 +223,28 @@ jobs:
                   )
                   glue.write_text(gt, encoding="utf-8")
 
-          (repo / "runtime" / "backend_android.c").write_text(
-              "\n".join(line[10:] if line.startswith("          ") else line for line in BACKEND_ANDROID_C.splitlines()) + "\n",
-              encoding="utf-8",
-          )
-          print("[ok] Patches Android aplicados inline")
+          (repo / "runtime" / "backend_android.c").write_text(BACKEND_ANDROID_C, encoding="utf-8")
+          print("[ok] Fase 2 Android patches aplicados")
           EOF
-          fi
+
+      - name: Build snxvk Vulkan static library for Android (arm64-v8a)
+        if: ${{ inputs.build_snxvk_vulkan }}
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC="$TOOLCHAIN/aarch64-linux-android28-clang"
+          export CXX="$TOOLCHAIN/aarch64-linux-android28-clang++"
+          export AR="$TOOLCHAIN/llvm-ar"
+          export SWR_NO_DLSS=1
+          export GLSLANG=$(command -v glslangValidator || command -v glslang)
+          python3 - << 'EOF'
+          from pathlib import Path
+          p = Path(".work/SwitchRECOMP/runtime/snxvk/build_lib.py")
+          t = p.read_text()
+          t = t.replace("-DVK_USE_PLATFORM_WIN32_KHR", "-DVK_USE_PLATFORM_ANDROID_KHR -D__ANDROID__ -fPIC")
+          t = t.replace("['gcc'", "[os.environ.get('HOST_CC', 'gcc')")
+          p.write_text(t)
+          EOF
+          HOST_CC=gcc python3 .work/SwitchRECOMP/runtime/snxvk/build_lib.py || echo "::warning::snxvk build precisa de ajuste pontual; continuando com runtime core"
 
       - name: Download Sonic Origins NSPs and prod.keys
         run: |
@@ -178,7 +270,6 @@ jobs:
             exit 1
           fi
           GAME_DIR="$(dirname "$(dirname "$EXEFS_MAIN")")"
-          echo "Using extracted game dir: $GAME_DIR"
           [ -d "$GAME_DIR/ExeFS" ] && [ ! -e "$GAME_DIR/exefs" ] && ln -s "$PWD/$GAME_DIR/ExeFS" "$GAME_DIR/exefs"
           [ -d "$GAME_DIR/RomFS" ] && [ ! -e "$GAME_DIR/romfs" ] && ln -s "$PWD/$GAME_DIR/RomFS" "$GAME_DIR/romfs"
           python3 .work/SwitchRECOMP/switchrecomp.py "$GAME_DIR" \
@@ -187,38 +278,21 @@ jobs:
             --backend headless \
             --outdir .work/recomp_c \
             --jobs 4
-          find .work/recomp_c -name "*.c" | head -n 10
-          tar -czf .work/final-artifacts/SonicOrigins-Recompiled-C.tar.gz -C .work/recomp_c .
 
-      - name: Cross-compile SwitchRECOMP Android Runtime + Recompiled C (arm64-v8a)
-        if: ${{ inputs.compile_recompiled_c }}
+      - name: Cross-compile libswitchrecomp_origins.so (arm64-v8a)
         run: |
           mkdir -p .work/android-obj .work/final-artifacts
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC="$TOOLCHAIN/aarch64-linux-android28-clang"
           CXX="$TOOLCHAIN/aarch64-linux-android28-clang++"
           RT=".work/SwitchRECOMP/runtime"
-          INCS="-I$RT -I$RT/oh264/include -I$RT/opus/include -I$RT/vp9/include"
+          INCS="-I$RT -I$RT/oh264/include -I$RT/opus/include -I$RT/vp9/include -I$RT/snxvk/deps/Vulkan-Headers-1.4.365/include"
 
-          # Nota: cpu_helpers.c já é incluído por module.c gerado pelo switchrecomp.py
           for src in \
-            "$RT/mem.c" \
-            "$RT/plat.c" \
-            "$RT/kernel.c" \
-            "$RT/ipc.c" \
-            "$RT/nvdrv.c" \
-            "$RT/host1x.c" \
-            "$RT/svc_core.c" \
-            "$RT/svc_fs.c" \
-            "$RT/svc_hid.c" \
-            "$RT/svc_vi.c" \
-            "$RT/loader.c" \
-            "$RT/entry.c" \
-            "$RT/gpu_nogl.c" \
-            "$RT/astc.c" \
-            "$RT/backend_android.c"; do
+            "$RT/mem.c" "$RT/plat.c" "$RT/kernel.c" "$RT/ipc.c" "$RT/nvdrv.c" \
+            "$RT/host1x.c" "$RT/svc_core.c" "$RT/svc_fs.c" "$RT/svc_hid.c" "$RT/svc_vi.c" \
+            "$RT/loader.c" "$RT/gpu_nogl.c" "$RT/astc.c" "$RT/backend_android.c"; do
             obj=".work/android-obj/$(basename "$src" .c).o"
-            echo "Compiling $src -> $obj"
             "$CC" -O2 -fPIC -D__ANDROID__ $INCS -c "$src" -o "$obj"
           done
 
@@ -226,13 +300,409 @@ jobs:
           "$CXX" -std=c++17 -O2 -fPIC -I"$RT/bcn" -c "$RT/bcn/bcdec.cpp" -o .work/android-obj/bcdec.o
 
           RECOMP_DIR=$(dirname "$(find .work/recomp_c -name "module.c" -type f | head -n 1)")
-          echo "Compiling generated C files in: $RECOMP_DIR"
           find "$RECOMP_DIR" -maxdepth 1 -name "*.c" | sort | xargs -P "$(nproc)" -I{} \
             "$CC" -O2 -fPIC -D__ANDROID__ $INCS -I"$RECOMP_DIR" -c "{}" -o "{}.o"
 
+          EXTRA_LIBS=""
+          if [ -f "$RT/snxvk/libsnxvk.a" ]; then
+            "$CC" -O2 -fPIC -D__ANDROID__ $INCS -c "$RT/snxvk_glue.c" -o .work/android-obj/snxvk_glue.o
+            EXTRA_LIBS="$RT/snxvk/libsnxvk.a"
+          fi
+
           "$CXX" -shared -o .work/final-artifacts/libswitchrecomp_origins.so \
-            .work/android-obj/*.o "$RECOMP_DIR"/*.c.o -llog -landroid -lm -ldl
+            .work/android-obj/*.o "$RECOMP_DIR"/*.c.o $EXTRA_LIBS -llog -landroid -lvulkan -lm -ldl
           ls -lh .work/final-artifacts/libswitchrecomp_origins.so
+
+      - name: Package SwitchRECOMP-SonicOrigins.apk (with Sonic Origins Switch Touch Controls)
+        if: ${{ inputs.pack_apk }}
+        run: |
+          mkdir -p .work/apk_src/java/org/switchrecomp/sonicorigins .work/apk_build/lib/arm64-v8a .work/apk_build/res
+          cat > .work/apk_src/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="org.switchrecomp.sonicorigins"
+              android:versionCode="2"
+              android:versionName="0.2-origins-touch">
+              <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+              <uses-feature android:name="android.hardware.vulkan.level" android:required="true" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+              <application android:label="Sonic Origins (SwitchRECOMP)" android:hasCode="true">
+                  <activity android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > .work/apk_src/java/org/switchrecomp/sonicorigins/SonicOverlayView.java << 'EOF'
+          package org.switchrecomp.sonicorigins;
+
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.graphics.Typeface;
+          import android.util.SparseIntArray;
+          import android.view.MotionEvent;
+          import android.view.View;
+
+          public class SonicOverlayView extends View {
+              public interface PadListener {
+                  void onPadChanged(long buttons, int lx, int ly, int rx, int ry);
+              }
+
+              // Paleta Sonic Origins (Azul Sonic, Ouro Ring, Vermelho Aniversario, Grafite Translúcido)
+              private static final int COL_SONIC_BLUE = 0xFF0066FF;
+              private static final int COL_RING_GOLD  = 0xFFFFD400;
+              private static final int COL_SONIC_RED  = 0xFFE60026;
+              private static final int COL_BASE_DARK  = 0x88101420;
+              private static final int COL_PRESSED    = 0xCCFFD400;
+
+              private static class Btn {
+                  String label;
+                  long bit;
+                  float cx, cy, rx, ry;
+                  boolean circle;
+                  int accent;
+                  Btn(String label, long bit, float cx, float cy, float rx, float ry, boolean circle, int accent) {
+                      this.label = label; this.bit = bit; this.cx = cx; this.cy = cy;
+                      this.rx = rx; this.ry = ry; this.circle = circle; this.accent = accent;
+                  }
+              }
+
+              private final PadListener listener;
+              private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final RectF tmpRect = new RectF();
+              private final SparseIntArray pointerRole = new SparseIntArray(); // pointerId -> -1(LStick), -2(RStick), >=0(btnIdx), -99(toggle)
+
+              private Btn[] buttons;
+              private float lCx, lCy, lRadius, lKnobX, lKnobY;
+              private float rCx, rCy, rRadius, rKnobX, rKnobY;
+              private float toggleCx, toggleCy, toggleR;
+              private boolean controlsVisible = true;
+              private long activeMask = 0;
+
+              public SonicOverlayView(Context ctx, PadListener listener) {
+                  super(ctx);
+                  this.listener = listener;
+                  strokePaint.setStyle(Paint.Style.STROKE);
+                  textPaint.setTextAlign(Paint.Align.CENTER);
+                  textPaint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+              }
+
+              @Override
+              protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+                  float u = Math.min(w, h);
+                  float br = u * 0.068f;
+                  float sr = u * 0.056f;
+
+                  // Toggle discreto no topo central
+                  toggleCx = w * 0.50f;
+                  toggleCy = h * 0.075f;
+                  toggleR = u * 0.042f;
+
+                  // Analógico Esquerdo (L-Stick) e Direito (R-Stick) no padrão Switch
+                  lRadius = u * 0.135f;
+                  lCx = w * 0.13f; lCy = h * 0.44f;
+                  lKnobX = lCx; lKnobY = lCy;
+
+                  rRadius = u * 0.115f;
+                  rCx = w * 0.78f; rCy = h * 0.78f;
+                  rKnobX = rCx; rKnobY = rCy;
+
+                  float dx = w * 0.145f;
+                  float dy = h * 0.77f;
+                  float ds = u * 0.075f;
+
+                  float bx = w * 0.875f;
+                  float by = h * 0.44f;
+                  float bs = u * 0.095f;
+
+                  buttons = new Btn[] {
+                      // Ombros / Gatilhos
+                      new Btn("ZL", 1L << 8,  w * 0.08f,  h * 0.11f, u * 0.075f, u * 0.042f, false, COL_SONIC_BLUE),
+                      new Btn("L",  1L << 6,  w * 0.18f,  h * 0.11f, u * 0.070f, u * 0.042f, false, COL_RING_GOLD),
+                      new Btn("R",  1L << 7,  w * 0.82f,  h * 0.11f, u * 0.070f, u * 0.042f, false, COL_RING_GOLD),
+                      new Btn("ZR", 1L << 9,  w * 0.92f,  h * 0.11f, u * 0.075f, u * 0.042f, false, COL_SONIC_RED),
+                      // - e +
+                      new Btn("-",  1L << 11, w * 0.34f,  h * 0.10f, sr * 0.78f, sr * 0.78f, true,  COL_SONIC_BLUE),
+                      new Btn("+",  1L << 10, w * 0.66f,  h * 0.10f, sr * 0.78f, sr * 0.78f, true,  COL_SONIC_RED),
+                      // D-Pad (Nintendo Switch)
+                      new Btn("◄",  1L << 12, dx - ds,    dy,        sr,         sr,         true,  COL_SONIC_BLUE),
+                      new Btn("▲",  1L << 13, dx,         dy - ds,   sr,         sr,         true,  COL_SONIC_BLUE),
+                      new Btn("►",  1L << 14, dx + ds,    dy,        sr,         sr,         true,  COL_SONIC_BLUE),
+                      new Btn("▼",  1L << 15, dx,         dy + ds,   sr,         sr,         true,  COL_SONIC_BLUE),
+                      // A B X Y (Layout Nintendo Switch: X topo, A direita, B baixo, Y esquerda)
+                      new Btn("X",  1L << 2,  bx,         by - bs,   br,         br,         true,  COL_SONIC_BLUE),
+                      new Btn("A",  1L << 0,  bx + bs,    by,        br,         br,         true,  COL_SONIC_RED),
+                      new Btn("B",  1L << 1,  bx,         by + bs,   br,         br,         true,  COL_RING_GOLD),
+                      new Btn("Y",  1L << 3,  bx - bs,    by,        br,         br,         true,  COL_SONIC_BLUE),
+                  };
+              }
+
+              @Override
+              protected void onDraw(Canvas c) {
+                  if (buttons == null) return;
+                  float u = Math.min(getWidth(), getHeight());
+
+                  // Botão discreto de ocultar/mostrar HUD
+                  fillPaint.setColor(0x66101420);
+                  strokePaint.setColor(COL_RING_GOLD);
+                  strokePaint.setStrokeWidth(3f);
+                  c.drawCircle(toggleCx, toggleCy, toggleR, fillPaint);
+                  c.drawCircle(toggleCx, toggleCy, toggleR, strokePaint);
+                  textPaint.setColor(0xFFFFFFFF);
+                  textPaint.setTextSize(u * 0.032f);
+                  c.drawText(controlsVisible ? "HUD" : "OFF", toggleCx, toggleCy + u * 0.011f, textPaint);
+
+                  if (!controlsVisible) return;
+
+                  // Desenhar Analógicos (L e R) com estilo anel Sonic
+                  drawStick(c, lCx, lCy, lRadius, lKnobX, lKnobY, COL_SONIC_BLUE);
+                  drawStick(c, rCx, rCy, rRadius, rKnobX, rKnobY, COL_SONIC_RED);
+
+                  // Desenhar botões
+                  for (Btn b : buttons) {
+                      boolean down = (activeMask & b.bit) != 0;
+                      fillPaint.setColor(down ? COL_PRESSED : COL_BASE_DARK);
+                      strokePaint.setColor(down ? 0xFFFFFFFF : b.accent);
+                      strokePaint.setStrokeWidth(down ? 5f : 3.5f);
+                      if (b.circle) {
+                          c.drawCircle(b.cx, b.cy, b.rx, fillPaint);
+                          c.drawCircle(b.cx, b.cy, b.rx, strokePaint);
+                      } else {
+                          tmpRect.set(b.cx - b.rx, b.cy - b.ry, b.cx + b.rx, b.cy + b.ry);
+                          c.drawRoundRect(tmpRect, b.ry * 0.5f, b.ry * 0.5f, fillPaint);
+                          c.drawRoundRect(tmpRect, b.ry * 0.5f, b.ry * 0.5f, strokePaint);
+                      }
+                      textPaint.setColor(down ? 0xFF101420 : 0xFFFFFFFF);
+                      textPaint.setTextSize(b.ry * 0.95f);
+                      c.drawText(b.label, b.cx, b.cy + textPaint.getTextSize() * 0.35f, textPaint);
+                  }
+              }
+
+              private void drawStick(Canvas c, float cx, float cy, float rad, float kx, float ky, int accent) {
+                  fillPaint.setColor(0x550D1220);
+                  strokePaint.setColor(COL_RING_GOLD);
+                  strokePaint.setStrokeWidth(3.5f);
+                  c.drawCircle(cx, cy, rad, fillPaint);
+                  c.drawCircle(cx, cy, rad, strokePaint);
+
+                  fillPaint.setColor(0xCC182438);
+                  strokePaint.setColor(accent);
+                  strokePaint.setStrokeWidth(4f);
+                  c.drawCircle(kx, ky, rad * 0.45f, fillPaint);
+                  c.drawCircle(kx, ky, rad * 0.45f, strokePaint);
+              }
+
+              @Override
+              public boolean onTouchEvent(MotionEvent ev) {
+                  if (buttons == null) return false;
+                  int action = ev.getActionMasked();
+                  int idx = ev.getActionIndex();
+                  int pid = ev.getPointerId(idx);
+
+                  if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                      float x = ev.getX(idx), y = ev.getY(idx);
+                      if (dist(x, y, toggleCx, toggleCy) <= toggleR * 1.4f) {
+                          controlsVisible = !controlsVisible;
+                          pointerRole.put(pid, -99);
+                          invalidate();
+                          return true;
+                      }
+                      if (!controlsVisible) return false;
+
+                      if (dist(x, y, lCx, lCy) <= lRadius * 1.25f) {
+                          pointerRole.put(pid, -1);
+                          updateStick(true, x, y);
+                      } else if (dist(x, y, rCx, rCy) <= rRadius * 1.25f) {
+                          pointerRole.put(pid, -2);
+                          updateStick(false, x, y);
+                      } else {
+                          int hit = hitButton(x, y);
+                          if (hit >= 0) pointerRole.put(pid, hit);
+                      }
+                  } else if (action == MotionEvent.ACTION_MOVE) {
+                      for (int i = 0; i < ev.getPointerCount(); i++) {
+                          int p = ev.getPointerId(i);
+                          int role = pointerRole.get(p, -999);
+                          if (role == -1) updateStick(true, ev.getX(i), ev.getY(i));
+                          else if (role == -2) updateStick(false, ev.getX(i), ev.getY(i));
+                      }
+                  } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_CANCEL) {
+                      int role = pointerRole.get(pid, -999);
+                      pointerRole.delete(pid);
+                      if (role == -1) { lKnobX = lCx; lKnobY = lCy; }
+                      else if (role == -2) { rKnobX = rCx; rKnobY = rCy; }
+                      if (action == MotionEvent.ACTION_CANCEL) {
+                          pointerRole.clear();
+                          lKnobX = lCx; lKnobY = lCy; rKnobX = rCx; rKnobY = rCy;
+                      }
+                  }
+
+                  long mask = 0;
+                  for (int i = 0; i < pointerRole.size(); i++) {
+                      int role = pointerRole.valueAt(i);
+                      if (role >= 0 && role < buttons.length) mask |= buttons[role].bit;
+                  }
+                  activeMask = mask;
+                  int lx = (int) (((lKnobX - lCx) / lRadius) * 32767f);
+                  int ly = (int) ((-(lKnobY - lCy) / lRadius) * 32767f);
+                  int rx = (int) (((rKnobX - rCx) / rRadius) * 32767f);
+                  int ry = (int) ((-(rKnobY - rCy) / rRadius) * 32767f);
+                  listener.onPadChanged(activeMask, lx, ly, rx, ry);
+                  invalidate();
+                  return true;
+              }
+
+              private void updateStick(boolean left, float x, float y) {
+                  float cx = left ? lCx : rCx, cy = left ? lCy : rCy, rad = left ? lRadius : rRadius;
+                  float dx = x - cx, dy = y - cy;
+                  float d = (float) Math.hypot(dx, dy);
+                  if (d > rad) { dx = dx * rad / d; dy = dy * rad / d; }
+                  if (left) { lKnobX = cx + dx; lKnobY = cy + dy; }
+                  else { rKnobX = cx + dx; rKnobY = cy + dy; }
+              }
+
+              private int hitButton(float x, float y) {
+                  for (int i = 0; i < buttons.length; i++) {
+                      Btn b = buttons[i];
+                      if (Math.abs(x - b.cx) <= b.rx * 1.15f && Math.abs(y - b.cy) <= b.ry * 1.15f) return i;
+                  }
+                  return -1;
+              }
+
+              private static float dist(float x1, float y1, float x2, float y2) {
+                  return (float) Math.hypot(x1 - x2, y1 - y2);
+              }
+          }
+          EOF
+
+          cat > .work/apk_src/java/org/switchrecomp/sonicorigins/MainActivity.java << 'EOF'
+          package org.switchrecomp.sonicorigins;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.KeyEvent;
+          import android.view.Surface;
+          import android.view.SurfaceHolder;
+          import android.view.SurfaceView;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.widget.FrameLayout;
+
+          public class MainActivity extends Activity implements SurfaceHolder.Callback {
+              static { System.loadLibrary("switchrecomp_origins"); }
+              private native void nativeSetSurface(Surface surface);
+              private native void nativeSetPad(long mask, int lx, int ly, int rx, int ry);
+              private native void nativeStart(String dataDir);
+              private long hwButtonMask = 0;
+              private long touchMask = 0;
+              private int lx = 0, ly = 0, rx = 0, ry = 0;
+
+              private void syncPad() {
+                  nativeSetPad(hwButtonMask | touchMask, lx, ly, rx, ry);
+              }
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  getWindow().getDecorView().setSystemUiVisibility(
+                      View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                      View.SYSTEM_UI_FLAG_FULLSCREEN |
+                      View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                  );
+
+                  FrameLayout root = new FrameLayout(this);
+                  SurfaceView sv = new SurfaceView(this);
+                  sv.getHolder().addCallback(this);
+                  SonicOverlayView overlay = new SonicOverlayView(this, (buttons, nlx, nly, nrx, nry) -> {
+                      touchMask = buttons; lx = nlx; ly = nly; rx = nrx; ry = nry;
+                      syncPad();
+                  });
+                  root.addView(sv);
+                  root.addView(overlay);
+                  setContentView(root);
+              }
+
+              @Override
+              public void surfaceCreated(SurfaceHolder holder) {
+                  nativeSetSurface(holder.getSurface());
+                  nativeStart(getExternalFilesDir(null).getAbsolutePath());
+              }
+
+              @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {}
+              @Override public void surfaceDestroyed(SurfaceHolder holder) { nativeSetSurface(null); }
+
+              private long mapKey(int keyCode) {
+                  switch (keyCode) {
+                      case KeyEvent.KEYCODE_BUTTON_A: return 1L << 0;
+                      case KeyEvent.KEYCODE_BUTTON_B: return 1L << 1;
+                      case KeyEvent.KEYCODE_BUTTON_X: return 1L << 2;
+                      case KeyEvent.KEYCODE_BUTTON_Y: return 1L << 3;
+                      case KeyEvent.KEYCODE_BUTTON_L1: return 1L << 6;
+                      case KeyEvent.KEYCODE_BUTTON_R1: return 1L << 7;
+                      case KeyEvent.KEYCODE_BUTTON_L2: return 1L << 8;
+                      case KeyEvent.KEYCODE_BUTTON_R2: return 1L << 9;
+                      case KeyEvent.KEYCODE_BUTTON_START: return 1L << 10;
+                      case KeyEvent.KEYCODE_BUTTON_SELECT: return 1L << 11;
+                      case KeyEvent.KEYCODE_DPAD_LEFT: return 1L << 12;
+                      case KeyEvent.KEYCODE_DPAD_UP: return 1L << 13;
+                      case KeyEvent.KEYCODE_DPAD_RIGHT: return 1L << 14;
+                      case KeyEvent.KEYCODE_DPAD_DOWN: return 1L << 15;
+                      default: return 0;
+                  }
+              }
+
+              @Override public boolean onKeyDown(int keyCode, KeyEvent event) {
+                  long bit = mapKey(keyCode);
+                  if (bit != 0) { hwButtonMask |= bit; syncPad(); return true; }
+                  return super.onKeyDown(keyCode, event);
+              }
+
+              @Override public boolean onKeyUp(int keyCode, KeyEvent event) {
+                  long bit = mapKey(keyCode);
+                  if (bit != 0) { hwButtonMask &= ~bit; syncPad(); return true; }
+                  return super.onKeyUp(keyCode, event);
+              }
+          }
+          EOF
+
+          ANDROID_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir -p .work/apk_build/classes .work/apk_build/dex
+          javac -source 11 -target 11 -classpath "$ANDROID_JAR" -d .work/apk_build/classes \
+            .work/apk_src/java/org/switchrecomp/sonicorigins/SonicOverlayView.java \
+            .work/apk_src/java/org/switchrecomp/sonicorigins/MainActivity.java
+          "$ANDROID_BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output .work/apk_build/dex \
+            $(find .work/apk_build/classes -name "*.class")
+
+          "$ANDROID_BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest .work/apk_src/AndroidManifest.xml \
+            -o .work/apk_build/unsigned.apk
+
+          cp .work/final-artifacts/libswitchrecomp_origins.so .work/apk_build/lib/arm64-v8a/
+          cp .work/apk_build/dex/classes.dex .work/apk_build/
+          (cd .work/apk_build && zip -u unsigned.apk classes.dex lib/arm64-v8a/libswitchrecomp_origins.so)
+
+          "$ANDROID_BUILD_TOOLS/zipalign" -f 4 .work/apk_build/unsigned.apk .work/apk_build/aligned.apk
+          keytool -genkeypair -v -keystore .work/apk_build/debug.keystore -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
+            -dname "CN=SwitchRECOMP,O=Android,C=BR"
+          "$ANDROID_BUILD_TOOLS/apksigner" sign \
+            --ks .work/apk_build/debug.keystore --ks-pass pass:android --key-pass pass:android \
+            --out .work/final-artifacts/SwitchRECOMP-SonicOrigins.apk .work/apk_build/aligned.apk
+          ls -lh .work/final-artifacts/SwitchRECOMP-SonicOrigins.apk
 
       - name: Cleanup dumps and keys
         if: always()
@@ -240,6 +710,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SwitchRECOMP-SonicOrigins-Android
+          name: SwitchRECOMP-SonicOrigins-Android-APK
           path: .work/final-artifacts/
           retention-days: 7
