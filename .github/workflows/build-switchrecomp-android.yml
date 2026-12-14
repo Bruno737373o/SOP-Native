@@ -230,6 +230,12 @@ jobs:
                   )
                   glue.write_text(gt, encoding="utf-8")
 
+          main_c = repo / "runtime" / "main.c"
+          mt = main_c.read_text(encoding="utf-8", errors="replace")
+          if "extern GuestFn swr_interp_entry;" not in mt:
+              mt = mt.replace("GuestFn swr_interp_entry;", "extern GuestFn swr_interp_entry;", 1)
+              main_c.write_text(mt, encoding="utf-8")
+
           (repo / "runtime" / "backend_android.c").write_text(BACKEND_ANDROID_C, encoding="utf-8")
           print("[ok] Fase 2 Android patches aplicados")
           EOF
