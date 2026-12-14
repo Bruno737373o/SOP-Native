@@ -233,6 +233,9 @@ jobs:
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC="$TOOLCHAIN/aarch64-linux-android28-clang"
           export CXX="$TOOLCHAIN/aarch64-linux-android28-clang++"
+          export LD="$TOOLCHAIN/ld.lld"
+          export NM="$TOOLCHAIN/llvm-nm"
+          export OBJCOPY="$TOOLCHAIN/llvm-objcopy"
           export AR="$TOOLCHAIN/llvm-ar"
           export SWR_NO_DLSS=1
           export GLSLANG=$(command -v glslangValidator || command -v glslang)
@@ -241,7 +244,14 @@ jobs:
           p = Path(".work/SwitchRECOMP/runtime/snxvk/build_lib.py")
           t = p.read_text()
           t = t.replace("-DVK_USE_PLATFORM_WIN32_KHR", "-DVK_USE_PLATFORM_ANDROID_KHR -D__ANDROID__ -fPIC")
+          t = t.replace("'-DVK_NO_PROTOTYPES'", "'-DVK_NO_PROTOTYPES', '-fPIC'")
           t = t.replace("['gcc'", "[os.environ.get('HOST_CC', 'gcc')")
+          t = t.replace("'x86_64-w64-mingw32-gcc'", "os.environ['CC']")
+          t = t.replace("'x86_64-w64-mingw32-g++'", "os.environ['CXX']")
+          t = t.replace("'x86_64-w64-mingw32-ld'", "os.environ['LD']")
+          t = t.replace("'x86_64-w64-mingw32-nm'", "os.environ['NM']")
+          t = t.replace("'x86_64-w64-mingw32-objcopy'", "os.environ['OBJCOPY']")
+          t = t.replace("'x86_64-w64-mingw32-ar'", "os.environ['AR']")
           p.write_text(t)
           EOF
           HOST_CC=gcc python3 .work/SwitchRECOMP/runtime/snxvk/build_lib.py || echo "::warning::snxvk build precisa de ajuste pontual; continuando com runtime core"
@@ -358,7 +368,6 @@ jobs:
                   void onPadChanged(long buttons, int lx, int ly, int rx, int ry);
               }
 
-              // Paleta Sonic Origins (Azul Sonic, Ouro Ring, Vermelho Aniversario, Grafite Translúcido)
               private static final int COL_SONIC_BLUE = 0xFF0066FF;
               private static final int COL_RING_GOLD  = 0xFFFFD400;
               private static final int COL_SONIC_RED  = 0xFFE60026;
@@ -382,7 +391,7 @@ jobs:
               private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final RectF tmpRect = new RectF();
-              private final SparseIntArray pointerRole = new SparseIntArray(); // pointerId -> -1(LStick), -2(RStick), >=0(btnIdx), -99(toggle)
+              private final SparseIntArray pointerRole = new SparseIntArray();
 
               private Btn[] buttons;
               private float lCx, lCy, lRadius, lKnobX, lKnobY;
@@ -405,12 +414,10 @@ jobs:
                   float br = u * 0.068f;
                   float sr = u * 0.056f;
 
-                  // Toggle discreto no topo central
                   toggleCx = w * 0.50f;
                   toggleCy = h * 0.075f;
                   toggleR = u * 0.042f;
 
-                  // Analógico Esquerdo (L-Stick) e Direito (R-Stick) no padrão Switch
                   lRadius = u * 0.135f;
                   lCx = w * 0.13f; lCy = h * 0.44f;
                   lKnobX = lCx; lKnobY = lCy;
@@ -428,20 +435,16 @@ jobs:
                   float bs = u * 0.095f;
 
                   buttons = new Btn[] {
-                      // Ombros / Gatilhos
                       new Btn("ZL", 1L << 8,  w * 0.08f,  h * 0.11f, u * 0.075f, u * 0.042f, false, COL_SONIC_BLUE),
                       new Btn("L",  1L << 6,  w * 0.18f,  h * 0.11f, u * 0.070f, u * 0.042f, false, COL_RING_GOLD),
                       new Btn("R",  1L << 7,  w * 0.82f,  h * 0.11f, u * 0.070f, u * 0.042f, false, COL_RING_GOLD),
                       new Btn("ZR", 1L << 9,  w * 0.92f,  h * 0.11f, u * 0.075f, u * 0.042f, false, COL_SONIC_RED),
-                      // - e +
                       new Btn("-",  1L << 11, w * 0.34f,  h * 0.10f, sr * 0.78f, sr * 0.78f, true,  COL_SONIC_BLUE),
                       new Btn("+",  1L << 10, w * 0.66f,  h * 0.10f, sr * 0.78f, sr * 0.78f, true,  COL_SONIC_RED),
-                      // D-Pad (Nintendo Switch)
                       new Btn("◄",  1L << 12, dx - ds,    dy,        sr,         sr,         true,  COL_SONIC_BLUE),
                       new Btn("▲",  1L << 13, dx,         dy - ds,   sr,         sr,         true,  COL_SONIC_BLUE),
                       new Btn("►",  1L << 14, dx + ds,    dy,        sr,         sr,         true,  COL_SONIC_BLUE),
                       new Btn("▼",  1L << 15, dx,         dy + ds,   sr,         sr,         true,  COL_SONIC_BLUE),
-                      // A B X Y (Layout Nintendo Switch: X topo, A direita, B baixo, Y esquerda)
                       new Btn("X",  1L << 2,  bx,         by - bs,   br,         br,         true,  COL_SONIC_BLUE),
                       new Btn("A",  1L << 0,  bx + bs,    by,        br,         br,         true,  COL_SONIC_RED),
                       new Btn("B",  1L << 1,  bx,         by + bs,   br,         br,         true,  COL_RING_GOLD),
@@ -454,7 +457,6 @@ jobs:
                   if (buttons == null) return;
                   float u = Math.min(getWidth(), getHeight());
 
-                  // Botão discreto de ocultar/mostrar HUD
                   fillPaint.setColor(0x66101420);
                   strokePaint.setColor(COL_RING_GOLD);
                   strokePaint.setStrokeWidth(3f);
@@ -466,11 +468,9 @@ jobs:
 
                   if (!controlsVisible) return;
 
-                  // Desenhar Analógicos (L e R) com estilo anel Sonic
                   drawStick(c, lCx, lCy, lRadius, lKnobX, lKnobY, COL_SONIC_BLUE);
                   drawStick(c, rCx, rCy, rRadius, rKnobX, rKnobY, COL_SONIC_RED);
 
-                  // Desenhar botões
                   for (Btn b : buttons) {
                       boolean down = (activeMask & b.bit) != 0;
                       fillPaint.setColor(down ? COL_PRESSED : COL_BASE_DARK);
