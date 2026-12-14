@@ -187,6 +187,7 @@ jobs:
             --backend headless \
             --outdir .work/recomp_c \
             --jobs 4
+          find .work/recomp_c -name "*.c" | head -n 10
           tar -czf .work/final-artifacts/SonicOrigins-Recompiled-C.tar.gz -C .work/recomp_c .
 
       - name: Cross-compile SwitchRECOMP Android Runtime + Recompiled C (arm64-v8a)
@@ -199,8 +200,8 @@ jobs:
           RT=".work/SwitchRECOMP/runtime"
           INCS="-I$RT -I$RT/oh264/include -I$RT/opus/include -I$RT/vp9/include"
 
+          # Nota: cpu_helpers.c já é incluído por module.c gerado pelo switchrecomp.py
           for src in \
-            "$RT/cpu_helpers.c" \
             "$RT/mem.c" \
             "$RT/plat.c" \
             "$RT/kernel.c" \
@@ -224,13 +225,13 @@ jobs:
           "$CXX" -std=c++17 -O2 -fPIC -I"$RT/bcn" -c "$RT/bcn/bcn.cpp" -o .work/android-obj/bcn.o
           "$CXX" -std=c++17 -O2 -fPIC -I"$RT/bcn" -c "$RT/bcn/bcdec.cpp" -o .work/android-obj/bcdec.o
 
-          for cfile in .work/recomp_c/*.c; do
-            obj=".work/android-obj/recomp_$(basename "$cfile" .c).o"
-            "$CC" -O2 -fPIC -D__ANDROID__ $INCS -I.work/recomp_c -c "$cfile" -o "$obj"
-          done
+          RECOMP_DIR=$(dirname "$(find .work/recomp_c -name "module.c" -type f | head -n 1)")
+          echo "Compiling generated C files in: $RECOMP_DIR"
+          find "$RECOMP_DIR" -maxdepth 1 -name "*.c" | sort | xargs -P "$(nproc)" -I{} \
+            "$CC" -O2 -fPIC -D__ANDROID__ $INCS -I"$RECOMP_DIR" -c "{}" -o "{}.o"
 
           "$CXX" -shared -o .work/final-artifacts/libswitchrecomp_origins.so \
-            .work/android-obj/*.o -llog -landroid -lm -ldl
+            .work/android-obj/*.o "$RECOMP_DIR"/*.c.o -llog -landroid -lm -ldl
           ls -lh .work/final-artifacts/libswitchrecomp_origins.so
 
       - name: Cleanup dumps and keys
