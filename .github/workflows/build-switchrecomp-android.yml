@@ -319,7 +319,7 @@ jobs:
 
           RECOMP_DIR=$(dirname "$(find .work/recomp_c -name "module.c" -type f | head -n 1)")
           find "$RECOMP_DIR" -maxdepth 1 -name "*.c" | sort | xargs -P "$(nproc)" -I{} \
-            "$CC" -O2 -fPIC -D__ANDROID__ $INCS -I"$RECOMP_DIR" -c "{}" -o "{}.o"
+            "$CC" -O2 -fPIC -w -D__ANDROID__ $INCS -I"$RECOMP_DIR" -c "{}" -o "{}.o"
 
           EXTRA_LIBS=""
           if [ -f "$RT/snxvk/libsnxvk.a" ]; then
