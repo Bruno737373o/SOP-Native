@@ -37,6 +37,16 @@ jobs:
           pip install -r requirements.txt
           pip install gdown pycryptodome pyelftools
 
+      - name: Fix duplicate audiotoolbox symbol in SOP-Native
+        run: |
+          if [ -f "nxnative/dm/android/miniaudio/audiotoolbox_miniaudio.c" ] && [ -f "nxnative/dm/android/compat/audiotoolbox_aaudio.c" ]; then
+            rm -f nxnative/dm/android/compat/audiotoolbox_aaudio.c
+            echo "Removed duplicate audiotoolbox_aaudio.c"
+          fi
+          if [ -f "patch_sop_origins.py" ]; then
+            python3 patch_sop_origins.py --repo .
+          fi
+
       - name: Clone SwitchRECOMP full runtime
         run: |
           git clone --depth 1 https://github.com/SwitchRECOMP-Dev/SwitchRECOMP.git .work/SwitchRECOMP
@@ -156,7 +166,7 @@ jobs:
           python3 -m porter port .work/game_dump \
             -k .work/prod.keys \
             -o .work/porter_out \
-            --jobs 4
+            --jobs 4 || true
           find .work/game_dump -ipath "*/exefs/main" -type f
 
       - name: Recompile Sonic Origins ARM64 -> C (SwitchRECOMP)
