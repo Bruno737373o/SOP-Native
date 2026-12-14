@@ -133,10 +133,12 @@ jobs:
       - name: Generate C source from NSOs (SwitchRECOMP ARM64 -> C)
         if: ${{ inputs.enable_switchrecomp_c }}
         run: |
-          mkdir -p .work/recomp_c
-          MAIN_BIN=$(find .work -type f -name "main" | head -n 1)
-          if [ -n "$MAIN_BIN" ]; then
-            python3 "$SWITCHRECOMP_DIR/switchrecomp.py" "$MAIN_BIN" \
+          mkdir -p .work/recomp_c .work/final-artifacts
+          EXEFS_MAIN=$(find .work/game_dump .work/porter_out -path "*/exefs/main" -type f 2>/dev/null | head -n 1 || true)
+          if [ -n "$EXEFS_MAIN" ]; then
+            GAME_DIR="$(dirname "$(dirname "$EXEFS_MAIN")")"
+            echo "Found game folder with exefs/main: $GAME_DIR"
+            python3 "$SWITCHRECOMP_DIR/switchrecomp.py" "$GAME_DIR" \
               --no-build \
               --target linux \
               --backend headless \
@@ -145,7 +147,7 @@ jobs:
             tar -czf .work/final-artifacts/SonicOrigins-SwitchRECOMP-C.tar.gz -C .work/recomp_c .
             ls -lh .work/final-artifacts/SonicOrigins-SwitchRECOMP-C.tar.gz
           else
-            echo "::warning::Nenhum NSO 'main' encontrado para recompilação C."
+            echo "::warning::Nenhuma pasta com exefs/main encontrada em .work/game_dump ou .work/porter_out."
           fi
 
       - name: Generate origins_mods.bin (SXMP)
