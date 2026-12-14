@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
 Aplica patches de otimização, prevenção de crashes, correção do menu 3D (ilhas HE2),
-suporte completo a GPU Mali, otimização de áudio miniaudio e autodeteção de DLC (DM_AOC_DIR)
-no repositório SOP-Native para o Title ID 01009FB016286000 (Sonic Origins).
+suporte completo a GPU Mali, fix de subgroup Qualcomm (peanuts-native #2705),
+otimização de áudio miniaudio e autodeteção de DLC (DM_AOC_DIR) no repositório SOP-Native
+para o Title ID 01009FB016286000 (Sonic Origins).
 
 Uso na raiz do repositório SOP-Native:
   python3 patch_sop_origins.py --repo .
@@ -75,7 +76,7 @@ def patch_text_file(path: Path, replacements: list[tuple[str, str]]) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Otimizações HE2, prevenção de crashes, Mali e autodeteção DLC no SOP-Native.")
+    ap = argparse.ArgumentParser(description="Otimizações HE2, prevenção de crashes, Mali, fix Qualcomm subgroup e DLC no SOP-Native.")
     ap.add_argument("--repo", type=Path, default=Path("."), help="Raiz do repositório SOP-Native")
     args = ap.parse_args()
     repo = args.repo.resolve()
@@ -117,10 +118,14 @@ def main() -> int:
         [(f"int sxsg = {SXSG_EQ};", f"int sxsg = {BOTH_EQ};")],
     )
 
-    # 6. Libera subgroup 64 pinning em compute shaders HE2 para Adreno em gfx_vk_core.c
+    # 6. Libera subgroup 64 pinning em compute shaders HE2 apenas no Turnip (peanuts-native #2705: nunca pinar no driver proprietário Qualcomm)
     patch_text_file(
         repo / "nxnative/dm/android/gfx_vk_core.c",
-        [(f"if ({SXSG_NE} || !local) return NULL;", f"if ({BOTH_NE} || !local) return NULL;")],
+        [
+            (f"if ({SXSG_NE} || !local) return NULL;", f"if ({BOTH_NE} || !local) return NULL;"),
+            ("if (V.props.vendorID != 0x5143u || V.sg_size != 128u ||",
+             "if (V.props.vendorID != 0x5143u || !strcmp(vk_driver_kind(), \"qualcomm\") || V.sg_size != 128u ||"),
+        ],
     )
 
     # 7. Libera filtro ADPF de threads em segundo plano em perf_android.c (evita perda de FPS)
