@@ -57,21 +57,24 @@ jobs:
             git -C .work/switchrecomp sparse-checkout set --no-cone \
               /switchrecomp.py /nxloader.py /a64.py /codegen.py /brt.py /tools_sym.py \
               /runtime/cpu.h /runtime/cpu_helpers.c /runtime/astc.c \
-              /runtime/bcn /runtime/snxvk/src/nx/gpu /runtime/snxvk/src/common/utilities
+              /runtime/bcn /runtime/snxvk/src/nx/gpu /runtime/snxvk/src/common
             echo "SWITCHRECOMP_DIR=.work/switchrecomp" >> "$GITHUB_ENV"
           fi
 
       - name: Build SwitchRECOMP Android Texture Lib (BCn + ASTC + ETC2)
         run: |
-          mkdir -p .work/switchrecomp-android/obj .work/extra-inc/common/utilities .work/final-artifacts
+          mkdir -p .work/switchrecomp-android/obj .work/extra-inc .work/final-artifacts
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC="$TOOLCHAIN/aarch64-linux-android28-clang"
           CXX="$TOOLCHAIN/aarch64-linux-android28-clang++"
           AR="$TOOLCHAIN/llvm-ar"
 
-          if [ ! -f "$SWITCHRECOMP_DIR/runtime/snxvk/src/common/utilities/endian.h" ]; then
-            curl -fsSL "https://raw.githubusercontent.com/SwitchRECOMP-Dev/SwitchRECOMP/main/runtime/snxvk/src/common/utilities/endian.h" \
-              -o .work/extra-inc/common/utilities/endian.h
+          if [ ! -f "$SWITCHRECOMP_DIR/runtime/snxvk/src/common/cpu/aarch64/cpu.h" ]; then
+            git clone --depth 1 --filter=blob:none --sparse \
+              https://github.com/SwitchRECOMP-Dev/SwitchRECOMP.git \
+              .work/snxvk-common
+            git -C .work/snxvk-common sparse-checkout set --no-cone /runtime/snxvk/src/common
+            cp -r .work/snxvk-common/runtime/snxvk/src/common .work/extra-inc/
           fi
 
           "$CXX" -std=c++17 -O3 -fPIC \
