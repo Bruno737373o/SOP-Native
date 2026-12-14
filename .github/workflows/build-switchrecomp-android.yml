@@ -38,7 +38,106 @@ jobs:
 
       - name: Apply Android NDK patches to SwitchRECOMP
         run: |
-          python3 patch_switchrecomp_android.py --repo .work/SwitchRECOMP
+          if [ -f patch_switchrecomp_android.py ]; then
+            python3 patch_switchrecomp_android.py --repo .work/SwitchRECOMP
+          else
+            python3 - << 'EOF'
+          from pathlib import Path
+
+          repo = Path(".work/SwitchRECOMP").resolve()
+
+          BACKEND_ANDROID_C = r'''/* Backend Android (Fase 1: core + JNI/ANativeWindow hooks) para SwitchRECOMP */
+          #include "rt.h"
+          #include <android/log.h>
+          #include <android/native_window.h>
+          #include <android/native_window_jni.h>
+          #include <jni.h>
+
+          #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "SwitchRECOMP", __VA_ARGS__)
+
+          static ANativeWindow* g_android_window = NULL;
+          static volatile u64 g_touch_buttons = 0;
+
+          void backend_ini(const char* k, const char* v) { (void)k; (void)v; }
+          int video_has_gl(void) { return 0; }
+          void video_init(const char* title) { LOGI("video_init: %s (Android)", title ? title : "SwitchRECOMP"); }
+
+          void video_present_rgba(const u32* px, int w, int h, int stride) {
+              if (!g_android_window || !px || w <= 0 || h <= 0) return;
+              ANativeWindow_setBuffersGeometry(g_android_window, w, h, WINDOW_FORMAT_RGBA_8888);
+              ANativeWindow_Buffer buf;
+              if (ANativeWindow_lock(g_android_window, &buf, NULL) == 0) {
+                  u32* dst = (u32*)buf.bits;
+                  int copy_w = w < buf.width ? w : buf.width;
+                  int copy_h = h < buf.height ? h : buf.height;
+                  for (int y = 0; y < copy_h; y++) {
+                      memcpy(dst + (size_t)y * buf.stride, px + (size_t)y * stride, (size_t)copy_w * 4);
+                  }
+                  ANativeWindow_unlockAndPost(g_android_window);
+              }
+          }
+
+          void video_poll(void) { g_pad.buttons = g_touch_buttons; }
+          void frontend_frame(void) {}
+
+          JNIEXPORT void JNICALL
+          Java_org_switchrecomp_android_MainActivity_nativeSetSurface(JNIEnv* env, jobject thiz, jobject surface) {
+              (void)thiz;
+              if (g_android_window) { ANativeWindow_release(g_android_window); g_android_window = NULL; }
+              if (surface) g_android_window = ANativeWindow_fromSurface(env, surface);
+          }
+
+          JNIEXPORT void JNICALL
+          Java_org_switchrecomp_android_MainActivity_nativeSetButtons(JNIEnv* env, jobject thiz, jlong mask) {
+              (void)env; (void)thiz;
+              g_touch_buttons = (u64)mask;
+          }
+          '''
+
+          plat = repo / "runtime" / "plat.c"
+          text = plat.read_text(encoding="utf-8", errors="replace")
+          if "plat_message_android" not in text:
+              old_block = (
+                  "#include <spawn.h>\n#include <sys/wait.h>\nextern char** environ;\n\n"
+                  "static void reap(void* p){ int st; waitpid((pid_t)(size_t)p,&st,0); }\n\n"
+                  "void plat_message(const char* text, int error, int wait){"
+              )
+              new_block = (
+                  "#if defined(__ANDROID__)\n/* plat_message_android */\n"
+                  "void plat_message(const char* text, int error, int wait){\n"
+                  "  (void)wait;\n"
+                  "  fprintf(stderr, \"[SwitchRECOMP %s] %s\\n\", error ? \"ERROR\" : \"INFO\", text ? text : \"\");\n"
+                  "}\n#else\n" + old_block
+              )
+              idx = text.index(old_block)
+              text = text[:idx] + new_block + text[idx + len(old_block):]
+              close_pos = text.index("void plat_install_crash_handler(void){", idx)
+              text = text[:close_pos] + "#endif\n\n" + text[close_pos:]
+              plat.write_text(text, encoding="utf-8")
+
+          glue = repo / "runtime" / "snxvk_glue.c"
+          if glue.exists():
+              gt = glue.read_text(encoding="utf-8", errors="replace")
+              if "SWR_ANDROID_COMPAT" not in gt:
+                  gt = gt.replace(
+                      "#include <windows.h>",
+                      "/* SWR_ANDROID_COMPAT */\n#if defined(_WIN32)\n#include <windows.h>\n#else\n"
+                      "#include <stdint.h>\n#include <stdlib.h>\ntypedef long LONG;\ntypedef int64_t LONG64;\n"
+                      "#define _putenv(s) putenv((char*)(s))\n"
+                      "#define InterlockedIncrement(ptr) __atomic_add_fetch((ptr), 1, __ATOMIC_SEQ_CST)\n"
+                      "#define InterlockedDecrement(ptr) __atomic_sub_fetch((ptr), 1, __ATOMIC_SEQ_CST)\n"
+                      "#define InterlockedIncrement64(ptr) __atomic_add_fetch((ptr), 1, __ATOMIC_SEQ_CST)\n#endif",
+                      1,
+                  )
+                  glue.write_text(gt, encoding="utf-8")
+
+          (repo / "runtime" / "backend_android.c").write_text(
+              "\n".join(line[10:] if line.startswith("          ") else line for line in BACKEND_ANDROID_C.splitlines()) + "\n",
+              encoding="utf-8",
+          )
+          print("[ok] Patches Android aplicados inline")
+          EOF
+          fi
 
       - name: Download Sonic Origins NSPs and prod.keys
         run: |
@@ -83,7 +182,6 @@ jobs:
           RT=".work/SwitchRECOMP/runtime"
           INCS="-I$RT -I$RT/oh264/include -I$RT/opus/include -I$RT/vp9/include"
 
-          # Compila modulos core do runtime adaptados para Android
           for src in \
             "$RT/cpu_helpers.c" \
             "$RT/mem.c" \
@@ -109,7 +207,6 @@ jobs:
           "$CXX" -std=c++17 -O2 -fPIC -I"$RT/bcn" -c "$RT/bcn/bcn.cpp" -o .work/android-obj/bcn.o
           "$CXX" -std=c++17 -O2 -fPIC -I"$RT/bcn" -c "$RT/bcn/bcdec.cpp" -o .work/android-obj/bcdec.o
 
-          # Compila os arquivos C gerados pelo SwitchRECOMP
           for cfile in .work/recomp_c/*.c; do
             obj=".work/android-obj/recomp_$(basename "$cfile" .c).o"
             "$CC" -O2 -fPIC -D__ANDROID__ $INCS -I.work/recomp_c -c "$cfile" -o "$obj"
