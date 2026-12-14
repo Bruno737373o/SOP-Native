@@ -58,14 +58,14 @@ jobs:
           git clone --depth 1 https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git "$DEPS/VulkanMemoryAllocator-3.4.0"
           git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "$DEPS/Vulkan-Headers-1.4.365"
 
-      - name: Apply Fase 2 Android patches (plat.c, snxvk_glue.c, backend_android.c + VK_KHR_android_surface)
+      - name: Apply Fase 2 Android patches (plat.c, snxvk_glue.c, backend_android.c + swr_module_static)
         run: |
           python3 - << 'EOF'
           from pathlib import Path
 
           repo = Path(".work/SwitchRECOMP").resolve()
 
-          BACKEND_ANDROID_C = r'''/* Backend Android Fase 2: ANativeWindow + VK_KHR_android_surface + JNI + PadState */
+          BACKEND_ANDROID_C = r'''/* Backend Android Fase 2: ANativeWindow + VK_KHR_android_surface + swr_module_static + JNI */
           #include "rt.h"
           #include <android/log.h>
           #include <android/native_window.h>
@@ -86,6 +86,11 @@ jobs:
           static char g_data_dir[1024] = "/sdcard/Android/data/org.switchrecomp.sonicorigins/files";
 
           extern int swr_main(int argc, char** argv);
+          extern const void* swr_module(void);
+
+          const void* swr_module_static(void) {
+              return swr_module();
+          }
 
           void backend_ini(const char* k, const char* v) { (void)k; (void)v; }
           int video_has_gl(void) { return 0; }
@@ -146,8 +151,10 @@ jobs:
 
           static void* game_thread_fn(void* arg) {
               (void)arg;
-              char* argv[] = { "switchrecomp_origins", g_data_dir, NULL };
-              LOGI("Starting swr_main with data_dir=%s", g_data_dir);
+              static char exe_arg[1200];
+              snprintf(exe_arg, sizeof(exe_arg), "%s/SonicOrigins", g_data_dir);
+              char* argv[] = { exe_arg, "--docked=0", NULL };
+              LOGI("Starting swr_main with exe_arg=%s", exe_arg);
               swr_main(2, argv);
               return NULL;
           }
@@ -254,7 +261,7 @@ jobs:
           t = t.replace("'x86_64-w64-mingw32-ar'", "os.environ['AR']")
           p.write_text(t)
           EOF
-          HOST_CC=gcc python3 .work/SwitchRECOMP/runtime/snxvk/build_lib.py || echo "::warning::snxvk build precisa de ajuste pontual; continuando com runtime core"
+          HOST_CC=gcc python3 .work/SwitchRECOMP/runtime/snxvk/build_lib.py || echo "::warning::snxvk build falhou; continuando sem snxvk"
 
       - name: Download Sonic Origins NSPs and prod.keys
         run: |
@@ -299,9 +306,10 @@ jobs:
           INCS="-I$RT -I$RT/oh264/include -I$RT/opus/include -I$RT/vp9/include -I$RT/snxvk/deps/Vulkan-Headers-1.4.365/include"
 
           for src in \
-            "$RT/mem.c" "$RT/plat.c" "$RT/kernel.c" "$RT/ipc.c" "$RT/nvdrv.c" \
+            "$RT/main.c" "$RT/audio.c" "$RT/mem.c" "$RT/plat.c" "$RT/kernel.c" "$RT/ipc.c" "$RT/nvdrv.c" \
             "$RT/host1x.c" "$RT/svc_core.c" "$RT/svc_fs.c" "$RT/svc_hid.c" "$RT/svc_vi.c" \
-            "$RT/loader.c" "$RT/gpu_nogl.c" "$RT/astc.c" "$RT/backend_android.c"; do
+            "$RT/loader.c" "$RT/gpu.c" "$RT/gpu_engines.c" "$RT/gpu_3d.c" "$RT/gpu_nogl.c" \
+            "$RT/shader.c" "$RT/shader_proc.c" "$RT/astc.c" "$RT/backend_android.c"; do
             obj=".work/android-obj/$(basename "$src" .c).o"
             "$CC" -O2 -fPIC -D__ANDROID__ $INCS -c "$src" -o "$obj"
           done
@@ -323,7 +331,7 @@ jobs:
             .work/android-obj/*.o "$RECOMP_DIR"/*.c.o $EXTRA_LIBS -llog -landroid -lvulkan -lm -ldl
           ls -lh .work/final-artifacts/libswitchrecomp_origins.so
 
-      - name: Package SwitchRECOMP-SonicOrigins.apk (with Sonic Origins Switch Touch Controls)
+      - name: Package SwitchRECOMP-SonicOrigins.apk (with File Picker Menu + Sonic Origins Touch Controls)
         if: ${{ inputs.pack_apk }}
         run: |
           mkdir -p .work/apk_src/java/org/switchrecomp/sonicorigins .work/apk_build/lib/arm64-v8a .work/apk_build/res
@@ -331,8 +339,8 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="org.switchrecomp.sonicorigins"
-              android:versionCode="2"
-              android:versionName="0.2-origins-touch">
+              android:versionCode="4"
+              android:versionName="0.4-origins-menu">
               <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
               <uses-feature android:name="android.hardware.vulkan.level" android:required="true" />
               <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
@@ -375,11 +383,7 @@ jobs:
               private static final int COL_PRESSED    = 0xCCFFD400;
 
               private static class Btn {
-                  String label;
-                  long bit;
-                  float cx, cy, rx, ry;
-                  boolean circle;
-                  int accent;
+                  String label; long bit; float cx, cy, rx, ry; boolean circle; int accent;
                   Btn(String label, long bit, float cx, float cy, float rx, float ry, boolean circle, int accent) {
                       this.label = label; this.bit = bit; this.cx = cx; this.cy = cy;
                       this.rx = rx; this.ry = ry; this.circle = circle; this.accent = accent;
@@ -411,28 +415,12 @@ jobs:
               @Override
               protected void onSizeChanged(int w, int h, int oldw, int oldh) {
                   float u = Math.min(w, h);
-                  float br = u * 0.068f;
-                  float sr = u * 0.056f;
-
-                  toggleCx = w * 0.50f;
-                  toggleCy = h * 0.075f;
-                  toggleR = u * 0.042f;
-
-                  lRadius = u * 0.135f;
-                  lCx = w * 0.13f; lCy = h * 0.44f;
-                  lKnobX = lCx; lKnobY = lCy;
-
-                  rRadius = u * 0.115f;
-                  rCx = w * 0.78f; rCy = h * 0.78f;
-                  rKnobX = rCx; rKnobY = rCy;
-
-                  float dx = w * 0.145f;
-                  float dy = h * 0.77f;
-                  float ds = u * 0.075f;
-
-                  float bx = w * 0.875f;
-                  float by = h * 0.44f;
-                  float bs = u * 0.095f;
+                  float br = u * 0.068f, sr = u * 0.056f;
+                  toggleCx = w * 0.50f; toggleCy = h * 0.075f; toggleR = u * 0.042f;
+                  lRadius = u * 0.135f; lCx = w * 0.13f; lCy = h * 0.44f; lKnobX = lCx; lKnobY = lCy;
+                  rRadius = u * 0.115f; rCx = w * 0.78f; rCy = h * 0.78f; rKnobX = rCx; rKnobY = rCy;
+                  float dx = w * 0.145f, dy = h * 0.77f, ds = u * 0.075f;
+                  float bx = w * 0.875f, by = h * 0.44f, bs = u * 0.095f;
 
                   buttons = new Btn[] {
                       new Btn("ZL", 1L << 8,  w * 0.08f,  h * 0.11f, u * 0.075f, u * 0.042f, false, COL_SONIC_BLUE),
@@ -456,99 +444,62 @@ jobs:
               protected void onDraw(Canvas c) {
                   if (buttons == null) return;
                   float u = Math.min(getWidth(), getHeight());
-
-                  fillPaint.setColor(0x66101420);
-                  strokePaint.setColor(COL_RING_GOLD);
-                  strokePaint.setStrokeWidth(3f);
+                  fillPaint.setColor(0x66101420); strokePaint.setColor(COL_RING_GOLD); strokePaint.setStrokeWidth(3f);
                   c.drawCircle(toggleCx, toggleCy, toggleR, fillPaint);
                   c.drawCircle(toggleCx, toggleCy, toggleR, strokePaint);
-                  textPaint.setColor(0xFFFFFFFF);
-                  textPaint.setTextSize(u * 0.032f);
+                  textPaint.setColor(0xFFFFFFFF); textPaint.setTextSize(u * 0.032f);
                   c.drawText(controlsVisible ? "HUD" : "OFF", toggleCx, toggleCy + u * 0.011f, textPaint);
-
                   if (!controlsVisible) return;
 
                   drawStick(c, lCx, lCy, lRadius, lKnobX, lKnobY, COL_SONIC_BLUE);
                   drawStick(c, rCx, rCy, rRadius, rKnobX, rKnobY, COL_SONIC_RED);
-
                   for (Btn b : buttons) {
                       boolean down = (activeMask & b.bit) != 0;
                       fillPaint.setColor(down ? COL_PRESSED : COL_BASE_DARK);
                       strokePaint.setColor(down ? 0xFFFFFFFF : b.accent);
                       strokePaint.setStrokeWidth(down ? 5f : 3.5f);
-                      if (b.circle) {
-                          c.drawCircle(b.cx, b.cy, b.rx, fillPaint);
-                          c.drawCircle(b.cx, b.cy, b.rx, strokePaint);
-                      } else {
+                      if (b.circle) { c.drawCircle(b.cx, b.cy, b.rx, fillPaint); c.drawCircle(b.cx, b.cy, b.rx, strokePaint); }
+                      else {
                           tmpRect.set(b.cx - b.rx, b.cy - b.ry, b.cx + b.rx, b.cy + b.ry);
                           c.drawRoundRect(tmpRect, b.ry * 0.5f, b.ry * 0.5f, fillPaint);
                           c.drawRoundRect(tmpRect, b.ry * 0.5f, b.ry * 0.5f, strokePaint);
                       }
-                      textPaint.setColor(down ? 0xFF101420 : 0xFFFFFFFF);
-                      textPaint.setTextSize(b.ry * 0.95f);
+                      textPaint.setColor(down ? 0xFF101420 : 0xFFFFFFFF); textPaint.setTextSize(b.ry * 0.95f);
                       c.drawText(b.label, b.cx, b.cy + textPaint.getTextSize() * 0.35f, textPaint);
                   }
               }
 
               private void drawStick(Canvas c, float cx, float cy, float rad, float kx, float ky, int accent) {
-                  fillPaint.setColor(0x550D1220);
-                  strokePaint.setColor(COL_RING_GOLD);
-                  strokePaint.setStrokeWidth(3.5f);
-                  c.drawCircle(cx, cy, rad, fillPaint);
-                  c.drawCircle(cx, cy, rad, strokePaint);
-
-                  fillPaint.setColor(0xCC182438);
-                  strokePaint.setColor(accent);
-                  strokePaint.setStrokeWidth(4f);
-                  c.drawCircle(kx, ky, rad * 0.45f, fillPaint);
-                  c.drawCircle(kx, ky, rad * 0.45f, strokePaint);
+                  fillPaint.setColor(0x550D1220); strokePaint.setColor(COL_RING_GOLD); strokePaint.setStrokeWidth(3.5f);
+                  c.drawCircle(cx, cy, rad, fillPaint); c.drawCircle(cx, cy, rad, strokePaint);
+                  fillPaint.setColor(0xCC182438); strokePaint.setColor(accent); strokePaint.setStrokeWidth(4f);
+                  c.drawCircle(kx, ky, rad * 0.45f, fillPaint); c.drawCircle(kx, ky, rad * 0.45f, strokePaint);
               }
 
               @Override
               public boolean onTouchEvent(MotionEvent ev) {
                   if (buttons == null) return false;
-                  int action = ev.getActionMasked();
-                  int idx = ev.getActionIndex();
-                  int pid = ev.getPointerId(idx);
-
+                  int action = ev.getActionMasked(), idx = ev.getActionIndex(), pid = ev.getPointerId(idx);
                   if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
                       float x = ev.getX(idx), y = ev.getY(idx);
                       if (dist(x, y, toggleCx, toggleCy) <= toggleR * 1.4f) {
-                          controlsVisible = !controlsVisible;
-                          pointerRole.put(pid, -99);
-                          invalidate();
-                          return true;
+                          controlsVisible = !controlsVisible; pointerRole.put(pid, -99); invalidate(); return true;
                       }
                       if (!controlsVisible) return false;
-
-                      if (dist(x, y, lCx, lCy) <= lRadius * 1.25f) {
-                          pointerRole.put(pid, -1);
-                          updateStick(true, x, y);
-                      } else if (dist(x, y, rCx, rCy) <= rRadius * 1.25f) {
-                          pointerRole.put(pid, -2);
-                          updateStick(false, x, y);
-                      } else {
-                          int hit = hitButton(x, y);
-                          if (hit >= 0) pointerRole.put(pid, hit);
-                      }
+                      if (dist(x, y, lCx, lCy) <= lRadius * 1.25f) { pointerRole.put(pid, -1); updateStick(true, x, y); }
+                      else if (dist(x, y, rCx, rCy) <= rRadius * 1.25f) { pointerRole.put(pid, -2); updateStick(false, x, y); }
+                      else { int hit = hitButton(x, y); if (hit >= 0) pointerRole.put(pid, hit); }
                   } else if (action == MotionEvent.ACTION_MOVE) {
                       for (int i = 0; i < ev.getPointerCount(); i++) {
-                          int p = ev.getPointerId(i);
-                          int role = pointerRole.get(p, -999);
+                          int p = ev.getPointerId(i), role = pointerRole.get(p, -999);
                           if (role == -1) updateStick(true, ev.getX(i), ev.getY(i));
                           else if (role == -2) updateStick(false, ev.getX(i), ev.getY(i));
                       }
                   } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP || action == MotionEvent.ACTION_CANCEL) {
-                      int role = pointerRole.get(pid, -999);
-                      pointerRole.delete(pid);
-                      if (role == -1) { lKnobX = lCx; lKnobY = lCy; }
-                      else if (role == -2) { rKnobX = rCx; rKnobY = rCy; }
-                      if (action == MotionEvent.ACTION_CANCEL) {
-                          pointerRole.clear();
-                          lKnobX = lCx; lKnobY = lCy; rKnobX = rCx; rKnobY = rCy;
-                      }
+                      int role = pointerRole.get(pid, -999); pointerRole.delete(pid);
+                      if (role == -1) { lKnobX = lCx; lKnobY = lCy; } else if (role == -2) { rKnobX = rCx; rKnobY = rCy; }
+                      if (action == MotionEvent.ACTION_CANCEL) { pointerRole.clear(); lKnobX = lCx; lKnobY = lCy; rKnobX = rCx; rKnobY = rCy; }
                   }
-
                   long mask = 0;
                   for (int i = 0; i < pointerRole.size(); i++) {
                       int role = pointerRole.valueAt(i);
@@ -566,11 +517,9 @@ jobs:
 
               private void updateStick(boolean left, float x, float y) {
                   float cx = left ? lCx : rCx, cy = left ? lCy : rCy, rad = left ? lRadius : rRadius;
-                  float dx = x - cx, dy = y - cy;
-                  float d = (float) Math.hypot(dx, dy);
+                  float dx = x - cx, dy = y - cy, d = (float) Math.hypot(dx, dy);
                   if (d > rad) { dx = dx * rad / d; dy = dy * rad / d; }
-                  if (left) { lKnobX = cx + dx; lKnobY = cy + dy; }
-                  else { rKnobX = cx + dx; rKnobY = cy + dy; }
+                  if (left) { lKnobX = cx + dx; lKnobY = cy + dy; } else { rKnobX = cx + dx; rKnobY = cy + dy; }
               }
 
               private int hitButton(float x, float y) {
@@ -581,9 +530,7 @@ jobs:
                   return -1;
               }
 
-              private static float dist(float x1, float y1, float x2, float y2) {
-                  return (float) Math.hypot(x1 - x2, y1 - y2);
-              }
+              private static float dist(float x1, float y1, float x2, float y2) { return (float) Math.hypot(x1 - x2, y1 - y2); }
           }
           EOF
 
@@ -591,27 +538,48 @@ jobs:
           package org.switchrecomp.sonicorigins;
 
           import android.app.Activity;
+          import android.content.Intent;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
           import android.os.Bundle;
+          import android.provider.DocumentsContract;
+          import android.view.Gravity;
           import android.view.KeyEvent;
           import android.view.Surface;
           import android.view.SurfaceHolder;
           import android.view.SurfaceView;
           import android.view.View;
           import android.view.WindowManager;
+          import android.widget.Button;
           import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.util.concurrent.Executors;
 
           public class MainActivity extends Activity implements SurfaceHolder.Callback {
               static { System.loadLibrary("switchrecomp_origins"); }
               private native void nativeSetSurface(Surface surface);
               private native void nativeSetPad(long mask, int lx, int ly, int rx, int ry);
               private native void nativeStart(String dataDir);
-              private long hwButtonMask = 0;
-              private long touchMask = 0;
-              private int lx = 0, ly = 0, rx = 0, ry = 0;
 
-              private void syncPad() {
-                  nativeSetPad(hwButtonMask | touchMask, lx, ly, rx, ry);
-              }
+              private static final int REQ_KEYS = 101;
+              private static final int REQ_NSP_BASE = 102;
+              private static final int REQ_NSP_UPD = 103;
+              private static final int REQ_FOLDER = 104;
+
+              private long hwButtonMask = 0, touchMask = 0;
+              private int lx = 0, ly = 0, rx = 0, ry = 0;
+              private File dataRoot, originsDataDir;
+              private TextView statusView;
+              private Button btnStart;
+
+              private void syncPad() { nativeSetPad(hwButtonMask | touchMask, lx, ly, rx, ry); }
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
@@ -622,7 +590,168 @@ jobs:
                       View.SYSTEM_UI_FLAG_FULLSCREEN |
                       View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                   );
+                  dataRoot = getExternalFilesDir(null);
+                  originsDataDir = new File(dataRoot, "SonicOrigins_data");
+                  originsDataDir.mkdirs();
+                  showMenu();
+              }
 
+              private void showMenu() {
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.parseColor("#0A0F1E"));
+
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER_HORIZONTAL);
+                  box.setPadding(48, 36, 48, 36);
+
+                  TextView title = new TextView(this);
+                  title.setText("SONIC ORIGINS — SWITCHRECOMP");
+                  title.setTextColor(Color.parseColor("#FFD400"));
+                  title.setTextSize(22f);
+                  title.setTypeface(null, Typeface.BOLD);
+                  title.setGravity(Gravity.CENTER);
+                  box.addView(title);
+
+                  statusView = new TextView(this);
+                  statusView.setTextColor(Color.WHITE);
+                  statusView.setTextSize(14f);
+                  statusView.setPadding(0, 20, 0, 24);
+                  statusView.setGravity(Gravity.CENTER);
+                  box.addView(statusView);
+
+                  box.addView(makeBtn("1. Selecionar prod.keys", "#0066FF", "#FFD400", v -> openFile(REQ_KEYS)));
+                  box.addView(makeBtn("2. Selecionar Base .NSP", "#0066FF", "#FFD400", v -> openFile(REQ_NSP_BASE)));
+                  box.addView(makeBtn("3. Selecionar Update .NSP (Opcional)", "#1B2644", "#0066FF", v -> openFile(REQ_NSP_UPD)));
+                  box.addView(makeBtn("4. Selecionar Pasta extraída (exefs / romfs)", "#1B2644", "#FFD400", v -> {
+                      Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                      startActivityForResult(i, REQ_FOLDER);
+                  }));
+
+                  btnStart = makeBtn("▶ INICIAR SONIC ORIGINS", "#E60026", "#FFD400", v -> startGameView());
+                  box.addView(btnStart);
+
+                  scroll.addView(box);
+                  setContentView(scroll);
+                  refreshStatus();
+              }
+
+              private Button makeBtn(String label, String bgHex, String strokeHex, View.OnClickListener click) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setTextColor(Color.WHITE);
+                  b.setTextSize(15f);
+                  b.setTypeface(null, Typeface.BOLD);
+                  b.setAllCaps(false);
+                  GradientDrawable gd = new GradientDrawable();
+                  gd.setColor(Color.parseColor(bgHex));
+                  gd.setStroke(4, Color.parseColor(strokeHex));
+                  gd.setCornerRadius(24f);
+                  b.setBackground(gd);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                  lp.setMargins(0, 10, 0, 10);
+                  b.setLayoutParams(lp);
+                  b.setPadding(24, 20, 24, 20);
+                  b.setOnClickListener(click);
+                  return b;
+              }
+
+              private void openFile(int reqCode) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  startActivityForResult(i, reqCode);
+              }
+
+              private void refreshStatus() {
+                  boolean hasKeys = new File(originsDataDir, "prod.keys").exists();
+                  boolean hasBaseNsp = new File(originsDataDir, "base.nsp").exists();
+                  boolean hasUpdNsp = new File(originsDataDir, "update.nsp").exists();
+                  boolean hasExefs = new File(originsDataDir, "exefs/main.npdm").exists();
+                  boolean hasRomfs = new File(originsDataDir, "romfs").exists();
+
+                  StringBuilder sb = new StringBuilder();
+                  sb.append(hasKeys ? "✅ prod.keys\n" : "⬜ prod.keys (não selecionado)\n");
+                  sb.append(hasBaseNsp ? "✅ base.nsp\n" : "⬜ base.nsp (não selecionado)\n");
+                  sb.append(hasUpdNsp ? "✅ update.nsp\n" : "⬜ update.nsp (opcional)\n");
+                  sb.append(hasExefs ? "✅ exefs/main.npdm pronto\n" : "❌ exefs/main.npdm faltando\n");
+                  sb.append(hasRomfs ? "✅ romfs/ encontrado\n" : "⬜ romfs/ (opcional/recomendado)\n");
+                  if (!hasExefs) {
+                      sb.append("\nObs: O runtime C do SwitchRECOMP lê exefs/ e romfs/ já extraídos.");
+                  }
+                  statusView.setText(sb.toString());
+                  btnStart.setEnabled(hasExefs);
+                  btnStart.setAlpha(hasExefs ? 1.0f : 0.45f);
+              }
+
+              @Override
+              protected void onActivityResult(int reqCode, int resCode, Intent data) {
+                  super.onActivityResult(reqCode, resCode, data);
+                  if (resCode != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+
+                  if (reqCode == REQ_KEYS) copyUriAsync(uri, new File(originsDataDir, "prod.keys"), "prod.keys");
+                  else if (reqCode == REQ_NSP_BASE) copyUriAsync(uri, new File(originsDataDir, "base.nsp"), "base.nsp");
+                  else if (reqCode == REQ_NSP_UPD) copyUriAsync(uri, new File(originsDataDir, "update.nsp"), "update.nsp");
+                  else if (reqCode == REQ_FOLDER) {
+                      statusView.setText("Importando pasta exefs/romfs... aguarde.");
+                      Executors.newSingleThreadExecutor().execute(() -> {
+                          try {
+                              Uri treeDoc = DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri));
+                              copyTreeRecursive(uri, treeDoc, originsDataDir);
+                          } catch (Exception e) {
+                              runOnUiThread(() -> statusView.setText("Erro ao importar pasta: " + e.getMessage()));
+                              return;
+                          }
+                          runOnUiThread(this::refreshStatus);
+                      });
+                  }
+              }
+
+              private void copyUriAsync(Uri uri, File dst, String label) {
+                  statusView.setText("Copiando " + label + "... aguarde.");
+                  Executors.newSingleThreadExecutor().execute(() -> {
+                      try (InputStream in = getContentResolver().openInputStream(uri);
+                           FileOutputStream out = new FileOutputStream(dst)) {
+                          byte[] buf = new byte[65536];
+                          int n;
+                          while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      } catch (Exception e) {
+                          runOnUiThread(() -> statusView.setText("Erro em " + label + ": " + e.getMessage()));
+                          return;
+                      }
+                      runOnUiThread(this::refreshStatus);
+                  });
+              }
+
+              private void copyTreeRecursive(Uri treeUri, Uri docUri, File targetDir) throws Exception {
+                  Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, DocumentsContract.getDocumentId(docUri));
+                  String[] proj = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE };
+                  try (android.database.Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
+                      if (c == null) return;
+                      while (c.moveToNext()) {
+                          String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                          Uri childDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
+                          if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                              String norm = name.equalsIgnoreCase("ExeFS") ? "exefs" : (name.equalsIgnoreCase("RomFS") ? "romfs" : name);
+                              File sub = new File(targetDir, norm);
+                              sub.mkdirs();
+                              copyTreeRecursive(treeUri, childDoc, sub);
+                          } else {
+                              File dst = new File(targetDir, name);
+                              try (InputStream in = getContentResolver().openInputStream(childDoc);
+                                   FileOutputStream out = new FileOutputStream(dst)) {
+                                  byte[] buf = new byte[65536];
+                                  int n;
+                                  while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private void startGameView() {
                   FrameLayout root = new FrameLayout(this);
                   SurfaceView sv = new SurfaceView(this);
                   sv.getHolder().addCallback(this);
@@ -638,7 +767,7 @@ jobs:
               @Override
               public void surfaceCreated(SurfaceHolder holder) {
                   nativeSetSurface(holder.getSurface());
-                  nativeStart(getExternalFilesDir(null).getAbsolutePath());
+                  nativeStart(dataRoot.getAbsolutePath());
               }
 
               @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {}
