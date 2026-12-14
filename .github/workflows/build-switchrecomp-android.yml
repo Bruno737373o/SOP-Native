@@ -23,6 +23,10 @@ jobs:
         with:
           python-version: '3.12'
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Install Android NDK r27c (27.2.12479018)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
@@ -30,6 +34,7 @@ jobs:
 
       - name: Install tools and Python deps
         run: |
+          pip install -r requirements.txt
           pip install gdown pycryptodome pyelftools
 
       - name: Clone SwitchRECOMP full runtime
@@ -146,24 +151,26 @@ jobs:
           gdown "1TMK0Hgds-VBdYNqnRZXPBdp43FM3spI8" -O .work/game_dump/base.nsp
           gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
 
-      - name: Extract exefs from NSP using porter/hactool
+      - name: Extract exefs from NSP using porter (nx_extract)
         run: |
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           python3 -m porter port .work/game_dump \
             -k .work/prod.keys \
             -o .work/porter_out \
-            --jobs 4 || true
-          find .work/game_dump .work/porter_out -maxdepth 4 -name "main" || true
+            --jobs 4
+          find .work/game_dump -ipath "*/exefs/main" -type f
 
       - name: Recompile Sonic Origins ARM64 -> C (SwitchRECOMP)
         run: |
           mkdir -p .work/recomp_c .work/final-artifacts
-          EXEFS_MAIN=$(find .work/game_dump .work/porter_out -path "*/exefs/main" -type f 2>/dev/null | head -n 1 || true)
+          EXEFS_MAIN=$(find .work/game_dump .work/porter_out -ipath "*/exefs/main" -type f 2>/dev/null | sort | tail -n 1 || true)
           if [ -z "$EXEFS_MAIN" ]; then
-            echo "::error::Pasta com exefs/main não encontrada."
+            echo "::error::Pasta com ExeFS/main não encontrada."
             exit 1
           fi
           GAME_DIR="$(dirname "$(dirname "$EXEFS_MAIN")")"
+          echo "Using extracted game dir: $GAME_DIR"
+          [ -d "$GAME_DIR/ExeFS" ] && [ ! -e "$GAME_DIR/exefs" ] && ln -s "$PWD/$GAME_DIR/ExeFS" "$GAME_DIR/exefs"
+          [ -d "$GAME_DIR/RomFS" ] && [ ! -e "$GAME_DIR/romfs" ] && ln -s "$PWD/$GAME_DIR/RomFS" "$GAME_DIR/romfs"
           python3 .work/SwitchRECOMP/switchrecomp.py "$GAME_DIR" \
             --no-build \
             --target linux \
