@@ -1,0 +1,205 @@
+name: Build SonicOrigins-Native + SwitchRECOMP Support
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_android_apk:
+        description: 'Gerar SonicOrigins-Native.apk (SOP-Native + Turnip 710 v4.8)'
+        type: boolean
+        default: true
+      enable_switchrecomp_c:
+        description: 'Gerar código C recompilado (ARM64 -> C via SwitchRECOMP)'
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Android NDK r27c (27.2.12479018)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install gdown pycryptodome pyelftools
+
+      - name: Detect SwitchRECOMP files in SOP-Native
+        run: |
+          if [ -f "switchrecomp.py" ] && [ -d "runtime/bcn" ]; then
+            echo "Using SwitchRECOMP files from repo root"
+            echo "SWITCHRECOMP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "third_party/switchrecomp/switchrecomp.py" ]; then
+            echo "Using third_party/switchrecomp"
+            echo "SWITCHRECOMP_DIR=third_party/switchrecomp" >> "$GITHUB_ENV"
+          else
+            echo "Fetching sparse SwitchRECOMP relevant files..."
+            git clone --depth 1 --filter=blob:none --sparse \
+              https://github.com/SwitchRECOMP-Dev/SwitchRECOMP.git \
+              .work/switchrecomp
+            git -C .work/switchrecomp sparse-checkout set --no-cone \
+              /switchrecomp.py /nxloader.py /a64.py /codegen.py /brt.py /tools_sym.py \
+              /runtime/cpu.h /runtime/cpu_helpers.c /runtime/astc.c \
+              /runtime/bcn /runtime/snxvk/src/nx/gpu /runtime/snxvk/src/common/utilities
+            echo "SWITCHRECOMP_DIR=.work/switchrecomp" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build SwitchRECOMP Android Texture Lib (BCn + ASTC + ETC2)
+        run: |
+          mkdir -p .work/switchrecomp-android/obj .work/extra-inc/common/utilities .work/final-artifacts
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$TOOLCHAIN/aarch64-linux-android28-clang"
+          CXX="$TOOLCHAIN/aarch64-linux-android28-clang++"
+          AR="$TOOLCHAIN/llvm-ar"
+
+          if [ ! -f "$SWITCHRECOMP_DIR/runtime/snxvk/src/common/utilities/endian.h" ]; then
+            curl -fsSL "https://raw.githubusercontent.com/SwitchRECOMP-Dev/SwitchRECOMP/main/runtime/snxvk/src/common/utilities/endian.h" \
+              -o .work/extra-inc/common/utilities/endian.h
+          fi
+
+          "$CXX" -std=c++17 -O3 -fPIC \
+            -I "$SWITCHRECOMP_DIR/runtime/bcn" \
+            -c "$SWITCHRECOMP_DIR/runtime/bcn/bcn.cpp" \
+            -o .work/switchrecomp-android/obj/bcn.o
+
+          "$CXX" -std=c++17 -O3 -fPIC \
+            -I "$SWITCHRECOMP_DIR/runtime/bcn" \
+            -c "$SWITCHRECOMP_DIR/runtime/bcn/bcdec.cpp" \
+            -o .work/switchrecomp-android/obj/bcdec.o
+
+          "$CC" -O3 -fPIC \
+            -c "$SWITCHRECOMP_DIR/runtime/astc.c" \
+            -o .work/switchrecomp-android/obj/astc.o
+
+          "$CC" -O3 -fPIC \
+            -I "$SWITCHRECOMP_DIR/runtime/snxvk/src" \
+            -I .work/extra-inc \
+            -c "$SWITCHRECOMP_DIR/runtime/snxvk/src/nx/gpu/texture/etc2.c" \
+            -o .work/switchrecomp-android/obj/etc2.o
+
+          "$AR" rcs .work/final-artifacts/libswitchrecomp_tex.a \
+            .work/switchrecomp-android/obj/*.o
+          ls -lh .work/final-artifacts/libswitchrecomp_tex.a
+
+      - name: Apply Sonic Origins HE2 fixes and optimizations
+        if: ${{ inputs.build_android_apk }}
+        run: python3 patch_sop_origins.py --repo .
+
+      - name: Download Mesa Turnip driver (Adreno 710/720/722 v4.8; ignored automatically on Mali)
+        if: ${{ inputs.build_android_apk }}
+        run: |
+          mkdir -p .work/final-artifacts
+          curl -fsSL "https://github.com/Vauzi-17/710/releases/download/4.8/Turnip-710-720-722-v4.8-unified.zip" -o /tmp/turnip.zip
+          unzip -p /tmp/turnip.zip "*.so" > .work/final-artifacts/libvulkan_freedreno.so
+          rm -f /tmp/turnip.zip
+          ls -lh .work/final-artifacts/libvulkan_freedreno.so
+
+      - name: Download NSP(s) and prod.keys from Google Drive
+        run: |
+          mkdir -p .work/game_dump
+          gdown "1nwRQrZsdKCkFJJ4EoBWvir824L7ejciV" -O .work/prod.keys
+          gdown "1TMK0Hgds-VBdYNqnRZXPBdp43FM3spI8" -O .work/game_dump/base.nsp
+          gdown "1mewSUFRRT-HmedrAeZsyqAjwRZWAZox7" -O ".work/game_dump/Sonic Origins [01009FB016286800][v393216].nsp"
+          ls -lh .work/prod.keys .work/game_dump/
+
+      - name: Run porter pipeline (rewrite NSOs + translate shaders)
+        if: ${{ inputs.build_android_apk }}
+        run: |
+          python3 -m porter port .work/game_dump \
+            -k .work/prod.keys \
+            -o .work/porter_out \
+            --jobs 4
+
+      - name: Generate C source from NSOs (SwitchRECOMP ARM64 -> C)
+        if: ${{ inputs.enable_switchrecomp_c }}
+        run: |
+          mkdir -p .work/recomp_c
+          MAIN_BIN=$(find .work -type f -name "main" | head -n 1)
+          if [ -n "$MAIN_BIN" ]; then
+            python3 "$SWITCHRECOMP_DIR/switchrecomp.py" "$MAIN_BIN" \
+              --no-build \
+              --target linux \
+              --backend headless \
+              --outdir .work/recomp_c \
+              --jobs 4
+            tar -czf .work/final-artifacts/SonicOrigins-SwitchRECOMP-C.tar.gz -C .work/recomp_c .
+            ls -lh .work/final-artifacts/SonicOrigins-SwitchRECOMP-C.tar.gz
+          else
+            echo "::warning::Nenhum NSO 'main' encontrado para recompilação C."
+          fi
+
+      - name: Generate origins_mods.bin (SXMP)
+        if: ${{ inputs.build_android_apk }}
+        run: |
+          BUILD_DIR=".work/game_dump/01009FB016286000_build"
+          python3 nxnative/dm/android/tools/make_origins_modpatch.py \
+            --build-dir "$BUILD_DIR" \
+            --out .work/origins_mods.bin
+
+      - name: Build libdmhost.so + adrenotools
+        if: ${{ inputs.build_android_apk }}
+        run: |
+          python3 nxnative/dm/android/build.py \
+            --game 01009FB016286000 \
+            --ndk "$ANDROID_NDK_HOME" \
+            --release --adrenotools \
+            --out .work/origins-release \
+            --jobs 4
+
+      - name: Pack SonicOrigins-Native.apk
+        if: ${{ inputs.build_android_apk }}
+        run: |
+          mkdir -p "$HOME/.config/nx2android" .work/final-artifacts
+          BUILD_DIR=".work/game_dump/01009FB016286000_build"
+          python3 nxnative/dm/android/tools/pack_origins_apk.py \
+            --libdmhost .work/origins-release/libdmhost.so \
+            --adrenotools-dir .work/origins-release \
+            --driver .work/final-artifacts/libvulkan_freedreno.so \
+            --mods .work/origins_mods.bin \
+            --shaders "$BUILD_DIR/android/shaders.dmsv" \
+            --icons-dir "$BUILD_DIR/android" \
+            --ndk "$ANDROID_NDK_HOME" \
+            --sdk-root "$ANDROID_HOME" \
+            --version-code "${{ github.run_number }}" \
+            --out .work/final-artifacts/SonicOrigins-Native.apk
+
+      - name: Cleanup dumps and keys
+        if: always()
+        run: rm -rf .work/game_dump .work/prod.keys
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwitchRECOMP-Android-TexLib
+          path: .work/final-artifacts/libswitchrecomp_tex.a
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.enable_switchrecomp_c }}
+        with:
+          name: SonicOrigins-SwitchRECOMP-C
+          path: .work/final-artifacts/SonicOrigins-SwitchRECOMP-C.tar.gz
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.build_android_apk }}
+        with:
+          name: SonicOrigins-Native-APK
+          path: .work/final-artifacts/SonicOrigins-Native.apk
+          retention-days: 7
